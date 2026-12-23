@@ -9524,6 +9524,7 @@ _PORTAL_CSS = r"""body{background:var(--bg)}
 .table-search{width:min(100%,360px);min-height:40px;border:1px solid var(--line2);border-radius:10px;background:var(--panel2);color:var(--text);padding:9px 12px;font:inherit;font-size:13px;outline:none}
 .table-search:focus{border-color:var(--green);box-shadow:0 0 0 3px rgba(36,220,151,.1)}
 table.sortable thead th{cursor:pointer;user-select:none}
+#strategy-performance-table{min-width:620px}
 table.sortable thead th:hover{color:var(--green)}
 table.sortable thead th[data-sort-dir="asc"]::after{content:" ↑";color:var(--green)}
 table.sortable thead th[data-sort-dir="desc"]::after{content:" ↓";color:var(--green)}
@@ -10377,9 +10378,28 @@ _PORTAL_JS = r"""(function () {
     el.textContent = parts.length ? parts.join(' · ') : 'Learning data loaded.';
   }
 
+  function renderStrategyPerformance(learn) {
+    var table=$('strategy-performance-table'),body=table&&table.querySelector('tbody');if(!body)return;
+    body.innerHTML='';
+    var score=learn&&learn.scorecard||{},names=['scalp','day','swing','scalp_money'];
+    names.forEach(function(name){
+      var c=score[name]||{},m=c.r_metrics||{},label=name==='scalp_money'?'Scalp Money':name.charAt(0).toUpperCase()+name.slice(1);
+      var evidence=c.weak?'Needs review':(m.sample?'Evidence available':'Collecting data');
+      body.appendChild(h('tr',null,
+        h('td',{text:label}),
+        h('td',{text:String(m.sample==null?'—':m.sample)}),
+        h('td',{text:m.win_rate_pct==null?'—':fmt(m.win_rate_pct,1)+'%'}),
+        h('td',{text:m.expectancy_r==null?'—':fmt(m.expectancy_r,3)+'R'}),
+        h('td',{text:m.profit_factor_r==null?'—':fmt(m.profit_factor_r,2)}),
+        h('td',{text:evidence})
+      ));
+    });
+  }
+
   function renderLearningCentre(learn) {
     var root = $('learning-overview'), log = $('learning-decisions');
     if (!root || !log) return;
+    renderStrategyPerformance(learn);
     var status = learn && learn.status || {}, strategies = status.strategies || {};
     var score = learn && learn.scorecard || {}, names = ['scalp','day','swing','scalp_money'];
     root.innerHTML = '';
@@ -10580,6 +10600,8 @@ _PORTAL_JS = r"""(function () {
       else if (/ok|filled|success|started/i.test(msg)) cls += ' ok';
       root.appendChild(h('div', { 'class': cls, text: msg }));
     });
+    var activitySearch=$('activity-search');
+    if(activitySearch){var q=activitySearch.value.toLowerCase();Array.from(root.children).forEach(function(row){row.style.display=!q||row.textContent.toLowerCase().includes(q)?'':'none';});}
   }
 
   function drawEquity(curve) {
@@ -11638,6 +11660,10 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
       <h3>Equity</h3>
       <div class="chart-box" id="equity-chart-wrap"><canvas id="equity-chart" width="800" height="200"></canvas></div>
       <div class="empty hidden" id="equity-empty">No equity history for this account yet.</div>
+    </div>
+    <div class="panel">
+      <div class="acct-head"><div><h3>Performance by strategy</h3><p class="muted">Verified closed-trade evidence, separated by engine.</p></div><button class="btn sm ghost" type="button" data-open-sec="learning">View learning</button></div>
+      <div class="scroll"><table class="data sortable" id="strategy-performance-table"><thead><tr><th>Strategy</th><th>Verified closes</th><th>Win rate</th><th>Expectancy</th><th>Profit factor</th><th>Evidence</th></tr></thead><tbody><tr><td colspan="6">Select an account to load strategy performance.</td></tr></tbody></table></div>
     </div>
   </section>
 
