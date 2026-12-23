@@ -10418,14 +10418,14 @@ _PORTAL_JS = r"""(function () {
     var active = st.strategy_running || (st.engine && st.engine.strategy_running) || {};
     var details = st.strategy_status || (st.engine && st.engine.strategy_status) || {};
     ['scalp', 'day', 'swing', 'scalp_money'].forEach(function (name) {
-      var el = document.querySelector('[data-strategy-status="' + name + '"]');
-      if (!el) return;
       var running = !!active[name];
       var detail = details[name] || {};
       var controlState = String(detail.control_state || (running ? 'running' : 'paused')).toLowerCase();
-      el.textContent = running ? 'Running' : (controlState === 'ended' ? 'Ended' : 'Paused');
-      if (detail.last_error) el.textContent += ' · ' + String(detail.last_error).slice(0, 90);
-      el.className = running ? 'badge b-run' : (controlState === 'ended' ? 'badge b-stop' : 'muted');
+      document.querySelectorAll('[data-strategy-status="' + name + '"]').forEach(function (el) {
+        el.textContent = running ? 'Running' : (controlState === 'ended' ? 'Ended' : 'Paused');
+        if (detail.last_error) el.textContent += ' · ' + String(detail.last_error).slice(0, 90);
+        el.className = running ? 'badge b-run' : (controlState === 'ended' ? 'badge b-stop' : 'muted');
+      });
     });
     var labels = ['Scalp', 'Day', 'Swing', 'Scalp Money'];
     $('ov-strategy').textContent = labels.map(function (label, i) {
