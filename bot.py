@@ -10394,7 +10394,9 @@ _PORTAL_JS = r"""(function () {
     if (!decisions.length) log.appendChild(h('div',{'class':'empty',text:'No learning decisions recorded yet.'}));
     decisions.forEach(function(d){
       var name=String(d.strategy||'strategy').replace(/_/g,' ');
-      var msg=d.reason||d.summary||d.decision||'Learning decision recorded';
+      var detail=d.detail||{};
+      var msg=detail.reason||detail.summary||detail.message||d.decision||'Learning decision recorded';
+      if(d.symbol)msg=String(d.symbol)+' · '+msg;
       log.appendChild(h('div',{'class':'log-item'},h('strong',{text:name}),h('span',{text:String(msg).slice(0,260)})));
     });
   }
