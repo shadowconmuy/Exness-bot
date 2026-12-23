@@ -8810,6 +8810,7 @@ async def multi_strategy_start(account_label: str, strategy: str, request: Reque
         runtime = _MULTI_RUNTIMES.get(user["id"], label)
         runtime.engine.start(name)
         runtime.running = True
+        runtime.state.setdefault("strategy_status", {}).setdefault(name, {})["control_state"] = "running"
         return {"ok": True, "running": True, "strategy": name,
                 "strategy_running": dict(runtime.state.get("strategy_running") or {})}
     except EngineStartRefused as exc: raise HTTPException(403, str(exc))
@@ -8825,7 +8826,23 @@ async def multi_strategy_stop(account_label: str, strategy: str, request: Reques
     stopped = runtime.engine.stop_strategy(name)
     runtime.running = runtime.engine.is_running()
     if not stopped: raise HTTPException(409, "Supervisor is still completing a broker request")
+    runtime.state.setdefault("strategy_status", {}).setdefault(name, {})["control_state"] = "paused"
     return {"ok": True, "strategy": name, "running": False,
+            "strategy_running": dict(runtime.state.get("strategy_running") or {})}
+
+@app.post("/api/accounts/{account_label}/strategies/{strategy}/end")
+async def multi_strategy_end(account_label: str, strategy: str, request: Request):
+    """End new entries for one strategy without force-closing its existing positions."""
+    user, label, _meta = _owned_account(request, account_label)
+    name = str(strategy or "").lower()
+    if name not in STRATEGY_TIMEFRAME_SECONDS: raise HTTPException(404, "Unknown strategy")
+    runtime = _MULTI_RUNTIMES.peek(user["id"], label)
+    if not runtime: return {"ok": True, "strategy": name, "running": False, "control_state": "ended"}
+    stopped = runtime.engine.stop_strategy(name)
+    runtime.running = runtime.engine.is_running()
+    if not stopped: raise HTTPException(409, "Supervisor is still completing a broker request")
+    runtime.state.setdefault("strategy_status", {}).setdefault(name, {})["control_state"] = "ended"
+    return {"ok": True, "strategy": name, "running": False, "control_state": "ended",
             "strategy_running": dict(runtime.state.get("strategy_running") or {})}
 
 @app.post("/api/accounts/{account_label}/engine/start")
@@ -9474,6 +9491,24 @@ _PORTAL_CSS = r"""body{background:var(--bg)}
 .page{padding-bottom:108px}
 @media(min-width:900px){.user-bottom-nav{left:50%;right:auto;transform:translateX(-50%);width:min(720px,calc(100vw - 40px));border:1px solid var(--line);border-bottom:0;border-radius:16px 16px 0 0}.user-more-menu{right:max(20px,calc((100vw - 720px)/2))}}
 @media(max-width:420px){.user-bottom-nav button{font-size:9px}.user-bottom-nav button .nav-icon{font-size:16px}}
+.home-strategy-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.home-strategy-card,.home-strategy-panel .strategy-card{min-width:0}
+.home-strategy-panel .strategy-card{display:flex;flex-direction:column;gap:10px}
+.home-strategy-panel .strategy-card .row{display:flex;flex-wrap:wrap;gap:7px}
+.home-strategy-panel .strategy-card .badge{align-self:flex-start}
+.home-scanner-panel{order:3}
+.home-scan-row{display:grid;grid-template-columns:34px minmax(0,1fr) auto;align-items:center;gap:10px;padding:11px 4px;border-bottom:1px solid var(--line)}
+.home-scan-row:last-child{border-bottom:0}
+.home-scan-rank{color:var(--muted);font-size:12px;font-weight:700}
+.home-scan-score{font-variant-numeric:tabular-nums;font-weight:700}
+.learning-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.learning-card{min-width:0}
+.learning-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:12px}
+.learning-detail{white-space:pre-line;line-height:1.55;margin:12px 0 0}
+#sec-charts .chart-box{min-height:300px}
+#sec-positions .scroll,#sec-history .scroll{overflow-x:auto}
+#sec-performance #equity-chart-wrap{min-height:240px}
+@media(max-width:680px){.home-strategy-grid,.learning-grid{grid-template-columns:1fr}.home-strategy-panel .strategy-card .row .btn{flex:1 1 auto}.learning-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
 
 .page{position:relative;z-index:1;max-width:1280px;margin:0 auto;padding:clamp(12px,2.5vw,24px);display:grid;gap:14px}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:clamp(14px,3vw,20px);min-width:0;box-shadow:0 18px 50px rgba(0,0,0,.35)}
@@ -10054,6 +10089,7 @@ _PORTAL_JS = r"""(function () {
     });
     if (name !== 'accounts' && selectedLabel()) refreshAccountData();
     if (name === 'charts' && selectedLabel()) loadChart();
+    if (name === 'overview' && selectedLabel()) renderUserScanner();
   }
 
   function setBadge(el, text, cls) {
@@ -10216,7 +10252,9 @@ _PORTAL_JS = r"""(function () {
     try {
       var learn = await call('/api/accounts/' + encodeURIComponent(label) + '/learning');
       applyLearning(learn);
+      renderLearningCentre(learn);
     } catch (e) { /* unavailable */ }
+    if (S.section === 'overview') await renderUserScanner();
     try {
       var st = await call('/api/accounts/' + encodeURIComponent(label) + '/status');
       applyStatus(st);
@@ -10307,6 +10345,73 @@ _PORTAL_JS = r"""(function () {
     el.textContent = parts.length ? parts.join(' · ') : 'Learning data loaded.';
   }
 
+  function renderLearningCentre(learn) {
+    var root = $('learning-overview'), log = $('learning-decisions');
+    if (!root || !log) return;
+    var status = learn && learn.status || {}, strategies = status.strategies || {};
+    var score = learn && learn.scorecard || {}, names = ['scalp','day','swing','scalp_money'];
+    root.innerHTML = '';
+    names.forEach(function (name) {
+      var st = strategies[name] || {}, card = score[name] || {}, m = card.r_metrics || {};
+      var val = st.validation || {}, direction = st.direction_learning || {};
+      var title = name === 'scalp_money' ? 'Scalp Money' : name.charAt(0).toUpperCase() + name.slice(1);
+      var metrics = h('div', {'class':'learning-metrics'},
+        h('div', {'class':'stat'},h('div',{'class':'k',text:'Verified closes'}),h('div',{'class':'v',text:String(m.sample != null ? m.sample : st.stored_trades || 0)})),
+        h('div', {'class':'stat'},h('div',{'class':'k',text:'Win rate'}),h('div',{'class':'v',text:m.win_rate_pct != null ? fmt(m.win_rate_pct,1)+'%' : '—'})),
+        h('div', {'class':'stat'},h('div',{'class':'k',text:'Expectancy'}),h('div',{'class':'v',text:m.expectancy_r != null ? fmt(m.expectancy_r,3)+'R' : 'Collecting data'})),
+        h('div', {'class':'stat'},h('div',{'class':'k',text:'Profit factor'}),h('div',{'class':'v',text:m.profit_factor_r != null ? fmt(m.profit_factor_r,2) : '—'}))
+      );
+      var detail = [];
+      if (val.status) detail.push('Validation: ' + String(val.status));
+      if (val.reason) detail.push(String(val.reason));
+      if (direction.summary) detail.push(String(direction.summary));
+      if (Array.isArray(st.context_warnings) && st.context_warnings.length) detail.push('Context warnings: ' + st.context_warnings.slice(0,3).join(' · '));
+      if (card.weak) detail.push('Evidence warning: this strategy currently meets the system weak-performance criteria.');
+      var setup = st.setup_performance || {};
+      if (name === 'scalp_money') ['trend_pullback','range_breakout','liquidity_sweep'].forEach(function(k){
+        var x=setup[k]||{}; detail.push(k.replace(/_/g,' ')+': '+(x.sample||0)+' closes · expectancy '+(x.expectancy_r == null ? '—' : fmt(x.expectancy_r,3)+'R'));
+      });
+      root.appendChild(h('div', {'class':'panel learning-card'},
+        h('div', {'class':'acct-head'},h('h3',{text:title}),h('span',{'class':'badge '+(card.weak?'b-stop':'b-demo'),text:card.weak?'Needs review':(st.mode||'Learning')})),
+        metrics,
+        h('p', {'class':'muted learning-detail',text:detail.length?detail.join('\n'):'No validated learning conclusions yet. The strategy is collecting verified outcomes.'})
+      ));
+    });
+    log.innerHTML = '';
+    var decisions = Array.isArray(learn && learn.decisions) ? learn.decisions.slice(0,20) : [];
+    if (!decisions.length) log.appendChild(h('div',{'class':'empty',text:'No learning decisions recorded yet.'}));
+    decisions.forEach(function(d){
+      var name=String(d.strategy||'strategy').replace(/_/g,' ');
+      var msg=d.reason||d.summary||d.decision||'Learning decision recorded';
+      log.appendChild(h('div',{'class':'log-item'},h('strong',{text:name}),h('span',{text:String(msg).slice(0,260)})));
+    });
+  }
+
+  async function renderUserScanner() {
+    var root=$('home-scan-list'), meta=$('home-scan-meta'), label=selectedLabel();
+    if(!root)return;
+    if(!label){root.innerHTML='<div class="empty">Select an account to load scanner results.</div>';return;}
+    root.innerHTML='<div class="empty">Scanning this account…</div>';
+    try {
+      var d=await call('/api/accounts/'+encodeURIComponent(label)+'/scanner');
+      var rows=Array.isArray(d.ranking)?d.ranking:[];
+      root.innerHTML='';
+      if(!rows.length){root.appendChild(h('div',{'class':'empty',text:'No qualifying markets returned by the scanner.'}));}
+      rows.slice(0,8).forEach(function(r,i){
+        var row=h('div',{'class':'home-scan-row'},
+          h('span',{'class':'home-scan-rank',text:String(i+1)}),
+          h('strong',{text:String(r.symbol||'—')}),
+          h('span',{'class':'home-scan-score',text:fmt(r.net,2)})
+        );
+        root.appendChild(row);
+      });
+      if(meta)meta.textContent='Checked '+(d.scanned_batch==null?'—':d.scanned_batch)+' instruments · '+(d.cached?'cached':'updated now');
+    } catch(e) {
+      root.innerHTML='';root.appendChild(h('div',{'class':'empty',text:'Scanner unavailable: '+e.message}));
+      if(meta)meta.textContent='';
+    }
+  }
+
   function applyStatus(st) {
     if (!st) return;
     if (st.settings) applyAccountData({ settings: st.settings });
@@ -10317,9 +10422,10 @@ _PORTAL_JS = r"""(function () {
       if (!el) return;
       var running = !!active[name];
       var detail = details[name] || {};
-      el.textContent = running ? 'Running' : 'Paused';
+      var controlState = String(detail.control_state || (running ? 'running' : 'paused')).toLowerCase();
+      el.textContent = running ? 'Running' : (controlState === 'ended' ? 'Ended' : 'Paused');
       if (detail.last_error) el.textContent += ' · ' + String(detail.last_error).slice(0, 90);
-      el.className = running ? 'badge b-run' : 'muted';
+      el.className = running ? 'badge b-run' : (controlState === 'ended' ? 'badge b-stop' : 'muted');
     });
     var labels = ['Scalp', 'Day', 'Swing', 'Scalp Money'];
     $('ov-strategy').textContent = labels.map(function (label, i) {
@@ -10455,10 +10561,14 @@ _PORTAL_JS = r"""(function () {
   async function strategyEngineAction(strategy, action) {
     var label = selectedLabel();
     if (!label) { toast('Select an account first', 'warn'); return; }
-    if (!['scalp', 'day', 'swing', 'scalp_money'].includes(strategy)) return;
+    if (!['scalp', 'day', 'swing', 'scalp_money'].includes(strategy) || !['start','stop','end'].includes(action)) return;
+    if (action === 'end') {
+      var confirmed = await dialog({title:'End '+strategy.replace('_',' ')+'?',body:'This stops new entries for this strategy. Existing positions will remain open and continue to be managed by the account engine; none will be force-closed.',confirmText:'End strategy',danger:true});
+      if (!confirmed) return;
+    }
     try {
       await call('/api/accounts/' + encodeURIComponent(label) + '/strategies/' + strategy + '/' + action, 'POST', {});
-      toast(strategy.replace('_', ' ') + (action === 'start' ? ' started' : ' paused'));
+      toast(strategy.replace('_', ' ') + (action === 'start' ? ' started' : action === 'end' ? ' ended; existing positions remain managed' : ' paused'));
       await refreshAccountData();
     } catch (e) { toast(e.message, 'err'); }
   }
@@ -10794,6 +10904,12 @@ _PORTAL_JS = r"""(function () {
     btn.addEventListener('click', function () {
       strategyEngineAction(btn.getAttribute('data-strategy'), btn.getAttribute('data-strategy-action'));
     });
+  });
+  if ($('btn-home-scan')) $('btn-home-scan').addEventListener('click', renderUserScanner);
+  if ($('btn-refresh-learning')) $('btn-refresh-learning').addEventListener('click', async function () {
+    var label=selectedLabel(); if(!label){toast('Select an account first','warn');return;}
+    try { var learn=await call('/api/accounts/'+encodeURIComponent(label)+'/learning'); applyLearning(learn); renderLearningCentre(learn); toast('Strategy learning refreshed'); }
+    catch(e){toast(e.message,'err');}
   });
   document.querySelectorAll('[data-sm-stage]').forEach(function (btn) {
     btn.addEventListener('click', function () { setScalpMoneyStage(btn.getAttribute('data-sm-stage')); });
@@ -11252,6 +11368,7 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
   <button type="button" data-more-sec="news">News &amp; calendar</button>
   <button type="button" data-more-sec="risk">Risk management</button>
   <button type="button" data-more-sec="activity">Activity log</button>
+  <button type="button" data-more-sec="learning">Strategy Learning</button>
 </div>
 <main class="page">
   <div class="banner" id="banner" role="status"></div>
@@ -11273,6 +11390,21 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
         <div class="stat"><div class="k">Floating P&amp;L</div><div class="v" id="st-floating">—</div></div>
         <div class="stat"><div class="k">Open positions</div><div class="v" id="st-poscount">—</div></div>
       </div>
+    </div>
+    <div class="panel home-strategy-panel">
+      <div class="acct-head"><div><h3>Strategy control centre</h3><p class="muted">Start, pause or end each strategy independently on the selected account.</p></div><span class="badge b-demo">INDEPENDENT ENGINES</span></div>
+      <div class="home-strategy-grid">
+        <div class="strategy-card"><div class="name">Scalp</div><div class="desc">Short-horizon entries and ATR-based risk controls.</div><div class="row"><button class="btn sm" data-set-mode="scalp" data-open-sec="strategies" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="scalp" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="scalp" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="scalp" type="button">End</button></div><span class="badge b-stop" data-strategy-status="scalp">Stopped</span></div>
+        <div class="strategy-card"><div class="name">Day Trading</div><div class="desc">Intraday entries with session-aware filters.</div><div class="row"><button class="btn sm" data-set-mode="day" data-open-sec="strategies" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="day" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="day" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="day" type="button">End</button></div><span class="badge b-stop" data-strategy-status="day">Stopped</span></div>
+        <div class="strategy-card"><div class="name">Swing Trading</div><div class="desc">Higher-timeframe trend and structure analysis.</div><div class="row"><button class="btn sm" data-set-mode="swing" data-open-sec="strategies" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="swing" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="swing" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="swing" type="button">End</button></div><span class="badge b-stop" data-strategy-status="swing">Stopped</span></div>
+        <div class="strategy-card"><div class="name">Scalp Money</div><div class="desc">Independent fast-scalping engine with its own learning and basket logic.</div><div class="row"><button class="btn sm" data-set-mode="scalp_money" data-open-sec="strategies" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="scalp_money" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="scalp_money" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="scalp_money" type="button">End</button></div><span class="badge b-stop" data-strategy-status="scalp_money">Stopped</span></div>
+      </div>
+      <p class="muted" style="margin:10px 0 0">Pause and End both stop new entries. End marks the strategy as ended; neither action force-closes its existing positions.</p>
+    </div>
+    <div class="panel home-scanner-panel">
+      <div class="acct-head"><div><h3>Market Scanner</h3><p class="muted">Top-ranked instruments from this account's broker connection.</p></div><div class="row"><button class="btn sm ghost" id="btn-home-scan" type="button">Refresh scan</button><button class="btn sm" type="button" data-open-sec="scanner">Full scanner</button></div></div>
+      <div id="home-scan-list"><div class="empty">Select an account to load scanner results.</div></div>
+      <p class="muted" id="home-scan-meta" style="margin:8px 0 0"></p>
     </div>
     <div class="panel">
       <div class="acct-head"><h3>Workspace shortcuts</h3><p class="muted">Open the main tools for this account.</p></div>
@@ -11343,10 +11475,10 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
     <div class="panel">
       <div class="acct-head"><h2>Strategy centre</h2><p class="muted" id="st-acct-label">Select an account first.</p></div>
       <div class="grid2" id="strategy-cards">
-        <div class="strategy-card" data-mode="scalp"><div class="name">Scalp</div><div class="desc">Short-horizon entries with tight risk. Uses scalp signal quality and ATR-based stops.</div><div class="row"><button class="btn sm" data-set-mode="scalp" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="scalp" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="scalp" type="button">Pause</button><span class="muted" data-strategy-status="scalp">Stopped</span></div></div>
-        <div class="strategy-card" data-mode="day"><div class="name">Day Trading</div><div class="desc">Intraday holds with session-aware filters and wider cooldowns.</div><div class="row"><button class="btn sm" data-set-mode="day" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="day" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="day" type="button">Pause</button><span class="muted" data-strategy-status="day">Stopped</span></div></div>
-        <div class="strategy-card" data-mode="swing"><div class="name">Swing Trading</div><div class="desc">Multi-bar trend following with ADX and higher timeframe context.</div><div class="row"><button class="btn sm" data-set-mode="swing" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="swing" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="swing" type="button">Pause</button><span class="muted" data-strategy-status="swing">Stopped</span></div></div>
-        <div class="strategy-card" data-mode="scalp_money"><div class="name">Scalp Money</div><div class="desc">Independent multi-stage strategy (A / B / C) with its own learning and basket logic.</div><div class="row"><button class="btn sm" data-set-mode="scalp_money" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="scalp_money" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="scalp_money" type="button">Pause</button><span class="muted" data-strategy-status="scalp_money">Stopped</span></div></div>
+        <div class="strategy-card" data-mode="scalp"><div class="name">Scalp</div><div class="desc">Short-horizon entries with tight risk. Uses scalp signal quality and ATR-based stops.</div><div class="row"><button class="btn sm" data-set-mode="scalp" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="scalp" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="scalp" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="scalp" type="button">End</button><span class="muted" data-strategy-status="scalp">Stopped</span></div></div>
+        <div class="strategy-card" data-mode="day"><div class="name">Day Trading</div><div class="desc">Intraday holds with session-aware filters and wider cooldowns.</div><div class="row"><button class="btn sm" data-set-mode="day" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="day" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="day" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="day" type="button">End</button><span class="muted" data-strategy-status="day">Stopped</span></div></div>
+        <div class="strategy-card" data-mode="swing"><div class="name">Swing Trading</div><div class="desc">Multi-bar trend following with ADX and higher timeframe context.</div><div class="row"><button class="btn sm" data-set-mode="swing" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="swing" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="swing" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="swing" type="button">End</button><span class="muted" data-strategy-status="swing">Stopped</span></div></div>
+        <div class="strategy-card" data-mode="scalp_money"><div class="name">Scalp Money</div><div class="desc">Independent multi-stage strategy (A / B / C) with its own learning and basket logic.</div><div class="row"><button class="btn sm" data-set-mode="scalp_money" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="scalp_money" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="scalp_money" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="scalp_money" type="button">End</button><span class="muted" data-strategy-status="scalp_money">Stopped</span></div></div>
       </div>
       <div class="panel" style="margin-top:14px">
         <div class="acct-head"><div><h3>Individual strategy settings</h3><p class="muted">Each strategy saves its own configuration to this account.</p></div><span class="badge b-demo">ACCOUNT-SCOPED</span></div>
@@ -11490,6 +11622,16 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
       <div id="scan-list"></div>
       <div class="empty" id="scan-empty">Select an account and run a scan.</div>
       <p class="muted" id="scan-meta" style="margin-top:10px"></p>
+    </div>
+  </section>
+
+  <!-- STRATEGY LEARNING -->
+  <section class="sec" id="sec-learning">
+    <div class="panel">
+      <div class="acct-head"><div><h2>Strategy Learning</h2><p class="muted">Evidence gathered independently by each strategy on the selected account.</p></div><button class="btn sm ghost" id="btn-refresh-learning" type="button">Refresh learning</button></div>
+      <p class="muted">Learning is based on recorded, verified closed-trade outcomes. It does not increase risk, bypass safety limits or guarantee future performance.</p>
+      <div id="learning-overview" class="learning-grid"><div class="empty">Select an account to load learning evidence.</div></div>
+      <div class="panel" style="margin-top:14px"><h3>Recent learning decisions</h3><div id="learning-decisions" class="log-list"><div class="empty">No learning decisions loaded.</div></div></div>
     </div>
   </section>
 
