@@ -9460,6 +9460,21 @@ _PORTAL_CSS = r"""body{background:var(--bg)}
 .nav-bar button{flex:none;height:34px;padding:0 12px;border-radius:999px;border:1px solid var(--line2);background:transparent;color:var(--muted);font:600 12px/1 inherit;letter-spacing:.04em;text-transform:uppercase;cursor:pointer;white-space:nowrap}
 .nav-bar button:hover{color:var(--text);border-color:var(--green2)}
 .nav-bar button.active{color:#04140c;background:var(--green);border-color:var(--green)}
+/* User portal navigation follows the owner's five-slot bottom layout.
+   The user portal keeps its own colors, typography and component styling. */
+.user-bottom-nav{position:fixed;left:0;right:0;bottom:0;z-index:90;display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:0;padding:7px max(6px,env(safe-area-inset-left)) calc(7px + env(safe-area-inset-bottom));background:rgba(8,16,21,.97);border-top:1px solid var(--line);backdrop-filter:blur(16px)}
+.user-bottom-nav button{min-width:0;min-height:48px;border:0;border-right:1px solid var(--line);border-radius:0;background:transparent;color:var(--muted);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;font:600 10px/1.15 inherit;cursor:pointer}
+.user-bottom-nav button:last-child{border-right:0}
+.user-bottom-nav button .nav-icon{font-size:17px;line-height:1.1}
+.user-bottom-nav button.active{color:var(--green);background:rgba(36,220,151,.07);box-shadow:inset 0 2px 0 var(--green)}
+.user-more-menu{display:none;position:fixed;right:10px;bottom:76px;z-index:95;width:min(240px,calc(100vw - 20px));padding:7px;background:var(--panel);border:1px solid var(--line);border-radius:14px;box-shadow:0 18px 48px rgba(0,0,0,.45)}
+.user-more-menu.open{display:grid;grid-template-columns:1fr;gap:4px}
+.user-more-menu button{width:100%;padding:12px 13px;text-align:left;border:0;border-radius:9px;background:transparent;color:var(--text);font:600 13px inherit;cursor:pointer}
+.user-more-menu button:hover,.user-more-menu button.active{background:rgba(36,220,151,.1);color:var(--green)}
+.page{padding-bottom:108px}
+@media(min-width:900px){.user-bottom-nav{left:50%;right:auto;transform:translateX(-50%);width:min(720px,calc(100vw - 40px));border:1px solid var(--line);border-bottom:0;border-radius:16px 16px 0 0}.user-more-menu{right:max(20px,calc((100vw - 720px)/2))}}
+@media(max-width:420px){.user-bottom-nav button{font-size:9px}.user-bottom-nav button .nav-icon{font-size:16px}}
+
 .page{position:relative;z-index:1;max-width:1280px;margin:0 auto;padding:clamp(12px,2.5vw,24px);display:grid;gap:14px}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:clamp(14px,3vw,20px);min-width:0;box-shadow:0 18px 50px rgba(0,0,0,.35)}
 .panel h2,.panel h3{margin:0 0 4px;letter-spacing:-.01em}.panel h2{font-size:18px}.panel h3{font-size:15px}
@@ -10024,8 +10039,18 @@ _PORTAL_JS = r"""(function () {
     document.querySelectorAll('.sec').forEach(function (el) {
       el.classList.toggle('active', el.id === 'sec-' + name);
     });
-    document.querySelectorAll('#nav-bar button').forEach(function (btn) {
+    document.querySelectorAll('#nav-bar button[data-sec]').forEach(function (btn) {
       btn.classList.toggle('active', btn.getAttribute('data-sec') === name);
+    });
+    var moreMenu = $('user-more-menu');
+    var moreButton = $('btn-more-nav');
+    if (moreMenu) moreMenu.classList.remove('open');
+    if (moreButton) {
+      moreButton.classList.toggle('active', !['overview','charts','positions','performance','settings'].includes(name));
+      moreButton.setAttribute('aria-expanded', 'false');
+    }
+    document.querySelectorAll('[data-more-sec]').forEach(function (btn) {
+      btn.classList.toggle('active', btn.getAttribute('data-more-sec') === name);
     });
     if (name !== 'accounts' && selectedLabel()) refreshAccountData();
     if (name === 'charts' && selectedLabel()) loadChart();
@@ -10715,8 +10740,16 @@ _PORTAL_JS = r"""(function () {
   }
 
   /* ---------- events ---------- */
-  document.querySelectorAll('#nav-bar button').forEach(function (btn) {
+  document.querySelectorAll('#nav-bar button[data-sec]').forEach(function (btn) {
     btn.addEventListener('click', function () { showSection(btn.getAttribute('data-sec')); });
+  });
+  $('btn-more-nav').addEventListener('click', function () {
+    var menu = $('user-more-menu');
+    var open = menu.classList.toggle('open');
+    $('btn-more-nav').setAttribute('aria-expanded', open ? 'true' : 'false');
+  });
+  document.querySelectorAll('[data-more-sec]').forEach(function (btn) {
+    btn.addEventListener('click', function () { showSection(btn.getAttribute('data-more-sec')); });
   });
   document.querySelectorAll('[data-open-sec]').forEach(function (btn) {
     btn.addEventListener('click', function () {
@@ -11202,21 +11235,24 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
   <button class="btn ghost sm" id="btn-install" type="button">Install</button>
   <button class="btn ghost sm" id="btn-signout" type="button">Sign out</button>
 </div></header>
-<nav class="nav-bar" id="nav-bar" aria-label="Dashboard sections">
-  <button type="button" data-sec="overview" class="active">Home</button>
-  <button type="button" data-sec="accounts">Accounts</button>
-  <button type="button" data-sec="strategies">Strategies</button>
-  <button type="button" data-sec="positions">Positions</button>
-  <button type="button" data-sec="history">History</button>
-  <button type="button" data-sec="performance">Performance</button>
-  <button type="button" data-sec="scanner">Scanner</button>
-  <button type="button" data-sec="charts">Charts</button>
-  <button type="button" data-sec="backtest">Backtest</button>
-  <button type="button" data-sec="news">News</button>
-  <button type="button" data-sec="risk">Risk</button>
-  <button type="button" data-sec="settings">Settings</button>
-  <button type="button" data-sec="activity">Activity</button>
+<nav class="user-bottom-nav" id="nav-bar" aria-label="Dashboard navigation">
+  <button type="button" data-sec="overview" class="active"><span class="nav-icon">⌂</span><span>Home</span></button>
+  <button type="button" data-sec="charts"><span class="nav-icon">⌁</span><span>Charts</span></button>
+  <button type="button" data-sec="positions"><span class="nav-icon">▤</span><span>Positions</span></button>
+  <button type="button" data-sec="performance"><span class="nav-icon">▥</span><span>Performance</span></button>
+  <button type="button" data-sec="settings"><span class="nav-icon">⚙</span><span>Settings</span></button>
+  <button type="button" id="btn-more-nav" aria-expanded="false"><span class="nav-icon">•••</span><span>More</span></button>
 </nav>
+<div class="user-more-menu" id="user-more-menu" aria-label="More dashboard pages">
+  <button type="button" data-more-sec="accounts">Accounts</button>
+  <button type="button" data-more-sec="strategies">Strategies</button>
+  <button type="button" data-more-sec="history">Trade history</button>
+  <button type="button" data-more-sec="scanner">Market scanner</button>
+  <button type="button" data-more-sec="backtest">Backtesting</button>
+  <button type="button" data-more-sec="news">News &amp; calendar</button>
+  <button type="button" data-more-sec="risk">Risk management</button>
+  <button type="button" data-more-sec="activity">Activity log</button>
+</div>
 <main class="page">
   <div class="banner" id="banner" role="status"></div>
 
