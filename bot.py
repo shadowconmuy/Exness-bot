@@ -9521,7 +9521,7 @@ _PORTAL_CSS = r"""body{background:var(--bg)}
 #sec-performance #equity-chart-wrap{min-height:240px}
 @media(max-width:680px){.home-strategy-grid,.learning-grid{grid-template-columns:1fr}.home-strategy-panel .strategy-card .row .btn{flex:1 1 auto}.learning-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
 
-.page{position:relative;z-index:1;max-width:1280px;margin:0 auto;padding:clamp(12px,2.5vw,24px);display:grid;gap:14px}
+.page{position:relative;z-index:1;max-width:1280px;margin:0 auto;padding:clamp(12px,2.5vw,24px);display:grid;gap:14px}.page{padding-bottom:calc(clamp(12px,2.5vw,24px) + 108px)}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:clamp(14px,3vw,20px);min-width:0;box-shadow:0 18px 50px rgba(0,0,0,.35)}
 .panel h2,.panel h3{margin:0 0 4px;letter-spacing:-.01em}.panel h2{font-size:18px}.panel h3{font-size:15px}
 .muted{color:var(--muted);font-size:13px}
