@@ -9516,6 +9516,11 @@ _PORTAL_CSS = r"""body{background:var(--bg)}
 .learning-card{min-width:0}
 .learning-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:12px}
 .learning-detail{white-space:pre-line;line-height:1.55;margin:12px 0 0}
+.premium-disclosure summary{display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;list-style:none;font-weight:750}
+.premium-disclosure summary::-webkit-details-marker{display:none}
+.premium-disclosure summary::after{content:"+";font-size:20px;color:var(--green);line-height:1}
+.premium-disclosure[open] summary::after{content:"−"}
+.premium-disclosure .dbody{padding-top:14px}
 .portal-context{display:flex;align-items:flex-end;justify-content:space-between;gap:14px;padding:4px 2px 2px}
 .portal-eyebrow{font-size:10px;letter-spacing:.16em;font-weight:800;color:var(--muted)}
 .portal-context-title{font-size:clamp(20px,3vw,27px);font-weight:800;letter-spacing:-.04em;margin-top:3px}
@@ -11506,17 +11511,19 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
       <div id="home-scan-list"><div class="empty">Select an account to load scanner results.</div></div>
       <p class="muted" id="home-scan-meta" style="margin:8px 0 0"></p>
     </div>
-    <div class="panel">
-      <div class="acct-head"><h3>Workspace shortcuts</h3><p class="muted">Open the main tools for this account.</p></div>
-      <div class="row" style="flex-wrap:wrap">
-        <button class="btn sm" type="button" data-open-sec="strategies">Strategy engines</button>
-        <button class="btn sm" type="button" data-open-sec="charts">Charts</button>
-        <button class="btn sm" type="button" data-open-sec="backtest">Backtesting</button>
-        <button class="btn sm" type="button" data-open-sec="risk">Risk settings</button>
-        <button class="btn sm" type="button" data-open-sec="settings">Account settings</button>
-        <button class="btn sm" type="button" data-open-sec="performance">Performance</button>
+    <details class="panel premium-disclosure">
+      <summary><span>Workspace shortcuts</span><span class="muted">Open tools and settings</span></summary>
+      <div class="dbody">
+        <div class="row" style="flex-wrap:wrap">
+          <button class="btn sm" type="button" data-open-sec="strategies">Strategy engines</button>
+          <button class="btn sm" type="button" data-open-sec="charts">Charts</button>
+          <button class="btn sm" type="button" data-open-sec="backtest">Backtesting</button>
+          <button class="btn sm" type="button" data-open-sec="risk">Risk settings</button>
+          <button class="btn sm" type="button" data-open-sec="settings">Account settings</button>
+          <button class="btn sm" type="button" data-open-sec="performance">Performance</button>
+        </div>
       </div>
-    </div>
+    </details>
     <div class="grid2">
       <div class="panel">
         <h3>Quick actions</h3>
@@ -11745,16 +11752,16 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
   <section class="sec" id="sec-charts">
     <div class="panel">
       <div class="acct-head"><h2>Price chart</h2><p class="muted">Closed candles from the selected account.</p></div>
-      <div class="fgrid" style="margin-bottom:12px">
+      <div class="chart-head"><span id="chart-price-label">—</span></div>
+      <div class="chart-box"><canvas id="price-chart" width="800" height="240"></canvas></div>
+      <div class="empty hidden" id="chart-empty">No candles loaded.</div>
+      <div class="fgrid" style="margin-top:14px">
         <div class="f"><label for="ch-sym">Symbol</label><input id="ch-sym" value="EURUSD" maxlength="20"></div>
         <div class="f"><label for="ch-tf">Timeframe</label>
           <select id="ch-tf"><option>M5</option><option>M15</option><option>M30</option><option selected>H1</option><option>H4</option><option>D1</option></select>
         </div>
         <div class="f" style="align-self:end"><button class="btn" id="btn-load-chart" type="button">Load chart</button></div>
       </div>
-      <div class="chart-head"><span id="chart-price-label">—</span></div>
-      <div class="chart-box"><canvas id="price-chart" width="800" height="240"></canvas></div>
-      <div class="empty hidden" id="chart-empty">No candles loaded.</div>
     </div>
   </section>
 
