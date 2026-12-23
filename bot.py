@@ -7752,14 +7752,18 @@ class AccountEngine:
         now = datetime.now(timezone.utc)
         count, last_close = 0, None
         for trade in self.db.list_trades(self.user_id, limit=1000, account_label=self.account_label):
+            if str(trade.get("strategy", "scalp")).lower() != strategy:
+                continue
             try:
                 stamp = datetime.fromtimestamp(float(trade.get("time", 0)), timezone.utc)
             except (TypeError, ValueError, OverflowError, OSError):
                 continue
             if stamp.date() == now.date(): count += 1
-            if str(trade.get("symbol", "")).upper() == symbol and str(trade.get("strategy", "")).lower() == strategy:
+            if str(trade.get("symbol", "")).upper() == symbol:
                 last_close = stamp if last_close is None or stamp > last_close else last_close
         for p in self.db.list_positions(self.user_id, self.account_label):
+            if str(p.get("strategy", "scalp")).lower() != strategy:
+                continue
             try:
                 if datetime.fromtimestamp(float(p.get("opened_at", 0)), timezone.utc).date() == now.date(): count += 1
             except (TypeError, ValueError, OverflowError, OSError):
