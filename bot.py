@@ -6948,6 +6948,7 @@ ACCOUNT_SETTING_DEFAULTS = {
     "adaptive_learning": True, "structure_confirmation": False, "whitelist": ["EURUSD", "GBPUSD", "XAUUSD"],
     # Per-strategy open-position caps (1–5 each). Account hard ceiling remains HARD_MAX_OPEN_POSITIONS.
     "strategy_max_positions": {"scalp": 2, "day": 2, "swing": 2, "scalp_money": 2},
+    "strategy_profiles": {},
 }
 
 def _clamp_strategy_max_positions(raw):
@@ -6983,6 +6984,21 @@ def normalize_account_settings(raw):
         merged.update({k: v for k, v in raw.items() if k in ACCOUNT_SETTING_DEFAULTS or k.startswith("scalp_money")})
         if "strategy_max_positions" in raw:
             merged["strategy_max_positions"] = raw["strategy_max_positions"]
+    # Apply only the selected strategy's saved profile; profiles remain isolated by strategy.
+    mode_key = str(merged.get("mode", "scalp")).lower()
+    profiles = raw.get("strategy_profiles", {}) if isinstance(raw, dict) else {}
+    active_profile = profiles.get(mode_key, {}) if isinstance(profiles, dict) else {}
+    if isinstance(active_profile, dict):
+        for key in ("risk_per_trade", "max_positions", "symbol_cooldown_seconds",
+                    "max_trades_per_day", "max_spread_atr_pct", "max_atr_ratio_pct",
+                    "max_slippage_atr_pct", "stop_loss_atr", "take_profit_atr",
+                    "adaptive_learning", "learning_direction_override", "structure_confirmation"):
+            if key in active_profile:
+                merged[key] = active_profile[key]
+        if "max_positions" in active_profile:
+            strategy_caps = dict(merged.get("strategy_max_positions") or ACCOUNT_SETTING_DEFAULTS["strategy_max_positions"])
+            strategy_caps[mode_key] = active_profile["max_positions"]
+            merged["strategy_max_positions"] = strategy_caps
     out = dict(merged)
     risk = _fin(merged["risk_per_trade"])
     out["risk_per_trade"] = risk if risk and 0 < risk <= HARD_MAX_RISK_PER_TRADE else ACCOUNT_SETTING_DEFAULTS["risk_per_trade"]
@@ -7038,10 +7054,15 @@ class AccountEngine:
         self.learning = LearningScope(self.user_id, self.account_label)
         self.state.setdefault("positions", []); self.state.setdefault("running", False)
         self.state.setdefault("cycles", 0)
+        self.state.setdefault("strategy_running", {name: False for name in STRATEGY_TIMEFRAME_SECONDS})
+        self.state.setdefault("strategy_status", {name: {"running": False, "last_scan_at": None, "last_error": ""} for name in STRATEGY_TIMEFRAME_SECONDS})
 
     # ---------------- lifecycle ----------------
-    def start(self):
-        """Verify everything, then start the worker thread. Raises EngineStartRefused on any failure."""
+    def start(self, strategy=None):
+        """Start the account supervisor and enable one strategy or all four strategy workers."""
+        allowed = tuple(STRATEGY_TIMEFRAME_SECONDS)
+        if strategy is not None and str(strategy).lower() not in allowed:
+            raise EngineStartRefused("Unknown strategy")
         if _execution_disabled():
             raise EngineStartRefused("Order execution is disabled by EXNESSBOT_DISABLE_EXECUTION")
         if self._platform_halted():
@@ -7053,19 +7074,49 @@ class AccountEngine:
         if not check.ok:
             raise EngineStartRefused(check.reason)
         with self.lock:
-            if self._thread and self._thread.is_alive():
-                return False
+            active = self.state.setdefault("strategy_running", {name: False for name in allowed})
+            if strategy is None:
+                for name in allowed: active[name] = True
+            else:
+                active[str(strategy).lower()] = True
+            for name in allowed:
+                self.state.setdefault("strategy_status", {}).setdefault(name, {})["running"] = bool(active.get(name))
             self._stop.clear()
+            alive = bool(self._thread and self._thread.is_alive())
             self.state.update(running=True, halt_reason="", account_mode=check.mode,
                               live_trading_enabled=bool(check.mode == "live"))
-            self._thread = threading.Thread(target=self._run, name=f"engine-{self.user_id}-{self.account_label}", daemon=True)
-            self._thread.start()
-        self.db.audit("engine_started", self.user_id, self.account_label, {"mode": check.mode})
+            if not alive:
+                self._thread = threading.Thread(target=self._run, name=f"engine-{self.user_id}-{self.account_label}", daemon=True)
+                self._thread.start()
+        self.db.audit("strategy_engine_started", self.user_id, self.account_label,
+                      {"strategy": str(strategy).lower() if strategy else "all", "mode": check.mode})
         return True
 
+    def stop_strategy(self, strategy, timeout=15):
+        name = str(strategy or "").lower()
+        if name not in STRATEGY_TIMEFRAME_SECONDS:
+            raise ValueError("Unknown strategy")
+        with self.lock:
+            active = self.state.setdefault("strategy_running", {})
+            active[name] = False
+            self.state.setdefault("strategy_status", {}).setdefault(name, {})["running"] = False
+            if any(bool(active.get(key)) for key in STRATEGY_TIMEFRAME_SECONDS):
+                return True
+            self._stop.set()
+        thread = self._thread
+        if thread and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=max(0.0, float(timeout)))
+        alive = bool(thread and thread.is_alive())
+        with self.lock: self.state["running"] = alive
+        return not alive
+
     def stop(self, timeout=15):
-        """Request shutdown; never reports stopped while the worker is still alive."""
+        """Stop all strategy workers and the shared account supervisor."""
         self._stop.set()
+        with self.lock:
+            for name in STRATEGY_TIMEFRAME_SECONDS:
+                self.state.setdefault("strategy_running", {})[name] = False
+                self.state.setdefault("strategy_status", {}).setdefault(name, {})["running"] = False
         thread = self._thread
         if thread and thread is not threading.current_thread() and thread.is_alive():
             thread.join(timeout=max(0.0, float(timeout)))
@@ -7095,6 +7146,9 @@ class AccountEngine:
         finally:
             with self.lock:
                 self.state["running"] = False
+                for name in STRATEGY_TIMEFRAME_SECONDS:
+                    self.state.setdefault("strategy_running", {})[name] = False
+                    self.state.setdefault("strategy_status", {}).setdefault(name, {})["running"] = False
 
     def _halt(self, reason, *, stop=True):
         self.state["halt_reason"] = reason
@@ -7193,7 +7247,21 @@ class AccountEngine:
                     self.state["halt_reason"] = self._entries_blocked
                 return
             self.state["halt_reason"] = ""
-            self._scan_and_enter(positions, equity, start, today, check)
+            active = self.state.get("strategy_running") or {}
+            # One account supervisor owns reconciliation, position management and the shared
+            # order lock. Each strategy has its own settings profile and learning gate.
+            for strategy_name in ("scalp", "day", "swing", "scalp_money"):
+                if not active.get(strategy_name) or self._stop.is_set():
+                    continue
+                status = self.state.setdefault("strategy_status", {}).setdefault(strategy_name, {})
+                status.update(running=True, last_scan_at=int(self._clock()), last_error="")
+                try:
+                    self._scan_and_enter(positions, equity, start, today, check, strategy=strategy_name)
+                except Exception as exc:
+                    status["last_error"] = _redact_diagnostic_text(f"{type(exc).__name__}: {exc}")
+                    self.state["last_error"] = status["last_error"]
+                positions = self.db.list_positions(self.user_id, self.account_label)
+                self.state["positions"] = positions
 
     def _read_equity(self, account):
         snap = _with_retry(self.client.get_trading_snapshot, sleep=self._sleep, stop=self._stop)
@@ -7437,8 +7505,13 @@ class AccountEngine:
                 self._record_management(p, "Broker-confirmed ATR trailing stop", stop_loss=proposed, r_multiple=round(r_mult, 3))
 
     # ---------------- entry scan ----------------
-    def _scan_and_enter(self, positions, equity, start, today, check):
-        settings = normalize_account_settings(self.db.get_settings(self.user_id, self.account_label))
+    def _scan_and_enter(self, positions, equity, start, today, check, strategy=None):
+        raw_settings = self.db.get_settings(self.user_id, self.account_label)
+        mode = str(strategy or (raw_settings or {}).get("mode", "scalp")).lower()
+        if mode not in STRATEGY_TIMEFRAME_SECONDS: return
+        strategy_settings = dict(raw_settings or {})
+        strategy_settings["mode"] = mode
+        settings = normalize_account_settings(strategy_settings)
         mode = settings["mode"]
         instruments = _with_retry(self.client.get_instruments, sleep=self._sleep, stop=self._stop)
         symbols = discover_tradable_symbols(self.client, instruments)
@@ -7494,7 +7567,9 @@ class AccountEngine:
             if self._stop.is_set():
                 break
             positions = self.db.list_positions(self.user_id, self.account_label)
-            if len([p for p in positions if not p.get("pending_close")]) >= settings["max_positions"]:
+            strategy_open = [p for p in positions if not p.get("pending_close")
+                              and str(p.get("strategy", "scalp")).lower() == mode]
+            if len(strategy_open) >= strategy_max_positions_for(settings, mode):
                 break
             outcome = self._try_open(sig, settings, equity, start, today)
             if outcome:
@@ -7677,14 +7752,18 @@ class AccountEngine:
         now = datetime.now(timezone.utc)
         count, last_close = 0, None
         for trade in self.db.list_trades(self.user_id, limit=1000, account_label=self.account_label):
+            if str(trade.get("strategy", "scalp")).lower() != strategy:
+                continue
             try:
                 stamp = datetime.fromtimestamp(float(trade.get("time", 0)), timezone.utc)
             except (TypeError, ValueError, OverflowError, OSError):
                 continue
             if stamp.date() == now.date(): count += 1
-            if str(trade.get("symbol", "")).upper() == symbol and str(trade.get("strategy", "")).lower() == strategy:
+            if str(trade.get("symbol", "")).upper() == symbol:
                 last_close = stamp if last_close is None or stamp > last_close else last_close
         for p in self.db.list_positions(self.user_id, self.account_label):
+            if str(p.get("strategy", "scalp")).lower() != strategy:
+                continue
             try:
                 if datetime.fromtimestamp(float(p.get("opened_at", 0)), timezone.utc).date() == now.date(): count += 1
             except (TypeError, ValueError, OverflowError, OSError):
@@ -8721,6 +8800,34 @@ async def multi_snapshot(account_label: str, request: Request):
 def _public_state(state):
     return {k: v for k, v in dict(state).items() if k not in ("critical_untracked_position",) or v}
 
+@app.post("/api/accounts/{account_label}/strategies/{strategy}/start")
+async def multi_strategy_start(account_label: str, strategy: str, request: Request):
+    user, label, _meta = _owned_account(request, account_label)
+    name = str(strategy or "").lower()
+    if name not in STRATEGY_TIMEFRAME_SECONDS: raise HTTPException(404, "Unknown strategy")
+    if not demo_execution_ready(): raise HTTPException(503, "Account execution is disabled on this server")
+    try:
+        runtime = _MULTI_RUNTIMES.get(user["id"], label)
+        runtime.engine.start(name)
+        runtime.running = True
+        return {"ok": True, "running": True, "strategy": name,
+                "strategy_running": dict(runtime.state.get("strategy_running") or {})}
+    except EngineStartRefused as exc: raise HTTPException(403, str(exc))
+    except Exception as exc: raise HTTPException(400, "Could not start strategy: " + _redact_diagnostic_text(exc))
+
+@app.post("/api/accounts/{account_label}/strategies/{strategy}/stop")
+async def multi_strategy_stop(account_label: str, strategy: str, request: Request):
+    user, label, _meta = _owned_account(request, account_label)
+    name = str(strategy or "").lower()
+    if name not in STRATEGY_TIMEFRAME_SECONDS: raise HTTPException(404, "Unknown strategy")
+    runtime = _MULTI_RUNTIMES.peek(user["id"], label)
+    if not runtime: return {"ok": True, "strategy": name, "running": False}
+    stopped = runtime.engine.stop_strategy(name)
+    runtime.running = runtime.engine.is_running()
+    if not stopped: raise HTTPException(409, "Supervisor is still completing a broker request")
+    return {"ok": True, "strategy": name, "running": False,
+            "strategy_running": dict(runtime.state.get("strategy_running") or {})}
+
 @app.post("/api/accounts/{account_label}/engine/start")
 async def multi_engine_start(account_label: str, request: Request):
     user, label, meta = _owned_account(request, account_label)
@@ -8790,7 +8897,9 @@ async def multi_account_status(account_label: str, request: Request):
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     return {"account_label": label, "account_mode": meta["account_mode"],
             "live_authorized": bool(meta["live_trading_enabled"] and meta["live_confirmed_at"]),
-            "running": bool(runtime and runtime.engine.is_running()), "engine": state,
+            "running": bool(runtime and runtime.engine.is_running()),
+            "strategy_running": dict(state.get("strategy_running") or {name: False for name in STRATEGY_TIMEFRAME_SECONDS}),
+            "strategy_status": dict(state.get("strategy_status") or {}), "engine": state,
             "emergency_stopped": control["emergency_stopped"], "emergency_source": control.get("emergency_source"),
             "platform_halt": app_database.get_platform_control("trading_halt", False) not in (False, None), "daily_risk": app_database.get_daily_risk(user["id"], today, label),
             "unresolved_orders": app_database.list_order_intents(user["id"], label, active_only=True),
@@ -8819,6 +8928,49 @@ async def multi_save_settings(account_label: str, r: MultiSettingsRequest, reque
     if account_mode not in ("demo", "live"):
         raise HTTPException(409, "Saved broker account mode is invalid")
     settings = dict(r.settings)
+    previous = app_database.get_settings(user["id"], label) or {}
+    allowed_strategies = ("scalp", "day", "swing", "scalp_money")
+    profile_fields = {
+        "risk_per_trade": (0.0001, 0.02), "max_positions": (1, 5),
+        "symbol_cooldown_seconds": (0, 7200), "max_trades_per_day": (1, 100),
+        "max_spread_atr_pct": (1, 100), "max_atr_ratio_pct": (110, 1000),
+        "max_slippage_atr_pct": (1, 50), "stop_loss_atr": (0.5, 8),
+        "take_profit_atr": (0.5, 12),
+    }
+    profiles = dict(previous.get("strategy_profiles") or {})
+    incoming_profiles = settings.get("strategy_profiles", {})
+    if incoming_profiles is not None and not isinstance(incoming_profiles, dict):
+        raise HTTPException(400, "Strategy profiles must be an object")
+    for strategy_name, incoming in (incoming_profiles or {}).items():
+        if strategy_name not in allowed_strategies or not isinstance(incoming, dict):
+            raise HTTPException(400, "Invalid strategy profile")
+        profile = dict(profiles.get(strategy_name) or {})
+        for field, bounds in profile_fields.items():
+            if field in incoming:
+                try: value = float(incoming[field])
+                except (TypeError, ValueError, OverflowError): raise HTTPException(400, f"Invalid {field} for {strategy_name}")
+                if not math.isfinite(value) or not bounds[0] <= value <= bounds[1]:
+                    raise HTTPException(400, f"{strategy_name} {field} must be between {bounds[0]} and {bounds[1]}")
+                profile[field] = int(value) if field in ("max_positions", "symbol_cooldown_seconds", "max_trades_per_day") else value
+        for field in ("adaptive_learning", "learning_direction_override", "structure_confirmation"):
+            if field in incoming:
+                if not isinstance(incoming[field], bool):
+                    raise HTTPException(400, f"{field} must be true or false")
+                profile[field] = incoming[field]
+        if float(profile.get("risk_per_trade", 0.005)) * int(profile.get("max_positions", 2)) > HARD_MAX_COMBINED_OPEN_RISK + 1e-9:
+            raise HTTPException(400, f"{strategy_name} planned risk exceeds the combined open-risk safety ceiling")
+        profiles[strategy_name] = profile
+    if incoming_profiles:
+        settings["strategy_profiles"] = profiles
+    mode_hint = str(settings.get("mode", previous.get("mode", "scalp"))).lower()
+    active_profile = profiles.get(mode_hint, {})
+    if isinstance(active_profile, dict):
+        for key, value in active_profile.items():
+            settings[key] = value
+        if "max_positions" in active_profile:
+            strategy_caps = dict(settings.get("strategy_max_positions") or ACCOUNT_SETTING_DEFAULTS["strategy_max_positions"])
+            strategy_caps[mode_hint] = int(active_profile["max_positions"])
+            settings["strategy_max_positions"] = strategy_caps
     try: risk = float(settings.get("risk_per_trade", .005)); count = int(settings.get("max_positions", 1))
     except (TypeError, ValueError): raise HTTPException(400, "Invalid risk settings")
     max_risk = .02
@@ -8899,7 +9051,6 @@ async def multi_save_settings(account_label: str, r: MultiSettingsRequest, reque
                    for symbol in whitelist)):
         raise HTTPException(400, "Whitelist must contain up to 30 valid instrument symbols")
     settings["whitelist"] = [symbol.upper() for symbol in whitelist]
-    previous = app_database.get_settings(user["id"], label)
     for flag in ("learning_direction_override", "adaptive_learning", "structure_confirmation"):
         if flag in settings and not isinstance(settings[flag], bool):
             raise HTTPException(400, f"{flag} must be true or false")
@@ -9850,6 +10001,7 @@ _PORTAL_JS = r"""(function () {
     snap: null,
     data: null,
     settings: null,
+    profileMode: "scalp",
     polling: null,
     section: load('exb_section') || 'overview'
   };
@@ -10098,6 +10250,7 @@ _PORTAL_JS = r"""(function () {
     if (settings.symbol_cooldown_seconds != null) $('s-cooldown').value = settings.symbol_cooldown_seconds;
     if (settings.max_spread_atr_pct != null) $('s-spread').value = settings.max_spread_atr_pct;
     highlightStrategy(settings.mode);
+    showStrategyProfile(S.profileMode || settings.mode || "scalp");
     var trades = data.trades || data.history || [];
     if (Array.isArray(trades)) fillHistoryTable(trades);
     var logs = data.logs || data.activity || [];
@@ -10132,6 +10285,22 @@ _PORTAL_JS = r"""(function () {
   function applyStatus(st) {
     if (!st) return;
     if (st.settings) applyAccountData({ settings: st.settings });
+    var active = st.strategy_running || (st.engine && st.engine.strategy_running) || {};
+    var details = st.strategy_status || (st.engine && st.engine.strategy_status) || {};
+    ['scalp', 'day', 'swing', 'scalp_money'].forEach(function (name) {
+      var el = document.querySelector('[data-strategy-status="' + name + '"]');
+      if (!el) return;
+      var running = !!active[name];
+      var detail = details[name] || {};
+      el.textContent = running ? 'Running' : 'Paused';
+      if (detail.last_error) el.textContent += ' · ' + String(detail.last_error).slice(0, 90);
+      el.className = running ? 'badge b-run' : 'muted';
+    });
+    var labels = ['Scalp', 'Day', 'Swing', 'Scalp Money'];
+    $('ov-strategy').textContent = labels.map(function (label, i) {
+      var key = ['scalp', 'day', 'swing', 'scalp_money'][i];
+      return label + ': ' + (active[key] ? 'RUNNING' : 'PAUSED');
+    }).join(' · ');
   }
 
   function fillPositionsTable(positions, tableId, emptyId) {
@@ -10258,6 +10427,17 @@ _PORTAL_JS = r"""(function () {
     } catch (e) { toast(e.message, 'err'); }
   }
 
+  async function strategyEngineAction(strategy, action) {
+    var label = selectedLabel();
+    if (!label) { toast('Select an account first', 'warn'); return; }
+    if (!['scalp', 'day', 'swing', 'scalp_money'].includes(strategy)) return;
+    try {
+      await call('/api/accounts/' + encodeURIComponent(label) + '/strategies/' + strategy + '/' + action, 'POST', {});
+      toast(strategy.replace('_', ' ') + (action === 'start' ? ' started' : ' paused'));
+      await refreshAccountData();
+    } catch (e) { toast(e.message, 'err'); }
+  }
+
   async function emergencyStop() {
     var label = selectedLabel();
     if (!label) { toast('Select an account first', 'warn'); return; }
@@ -10328,6 +10508,84 @@ _PORTAL_JS = r"""(function () {
       if (S.selected === label) { S.selected = ''; store('exb_active_account', null); }
       await loadAccounts();
     } catch (e) { toast(e.message, 'err'); }
+  }
+
+  function profileDefaults(mode) {
+    var all = (S.settings && S.settings.strategy_profiles) || {};
+    var p = all[mode] || {};
+    var defaults = { risk_per_trade: 0.005, max_positions: 2,
+      symbol_cooldown_seconds: mode === "swing" ? 1200 : mode === "day" ? 600 : 180,
+      max_trades_per_day: 10, stop_loss_atr: 2, take_profit_atr: 3, max_spread_atr_pct: 20,
+      max_atr_ratio_pct: 250, max_slippage_atr_pct: 10, adaptive_learning: true,
+      learning_direction_override: true, structure_confirmation: false };
+    Object.keys(p).forEach(function (k) { defaults[k] = p[k]; });
+    var caps = (S.settings && S.settings.strategy_max_positions) || {};
+    defaults.max_positions = p.max_positions != null ? p.max_positions : (caps[mode] || defaults.max_positions);
+    return defaults;
+  }
+
+  function showStrategyProfile(mode) {
+    S.profileMode = mode;
+    var p = profileDefaults(mode);
+    var map = { "sp-risk": p.risk_per_trade * 100, "sp-positions": p.max_positions,
+      "sp-cooldown": p.symbol_cooldown_seconds, "sp-daily": p.max_trades_per_day,
+      "sp-stop": p.stop_loss_atr, "sp-target": p.take_profit_atr, "sp-spread": p.max_spread_atr_pct,
+      "sp-volatility": p.max_atr_ratio_pct, "sp-slippage": p.max_slippage_atr_pct };
+    Object.keys(map).forEach(function (id) { if ($(id)) $(id).value = map[id]; });
+    $("sp-adaptive").checked = p.adaptive_learning !== false;
+    $("sp-direction").checked = p.learning_direction_override !== false;
+    $("sp-structure").checked = p.structure_confirmation === true;
+    document.querySelectorAll("[data-profile-mode]").forEach(function (btn) {
+      var active = btn.getAttribute("data-profile-mode") === mode;
+      btn.classList.toggle("ghost", !active);
+    });
+    $("sp-help").textContent = mode.replace("_", " ").toUpperCase() + " settings · saved separately for this account.";
+  }
+
+  async function saveStrategyProfile() {
+    var label = selectedLabel();
+    if (!label) { toast("Select an account first", "warn"); return; }
+    var mode = S.profileMode || "scalp";
+    var p = {
+      risk_per_trade: Number($("sp-risk").value) / 100,
+      max_positions: Number($("sp-positions").value),
+      symbol_cooldown_seconds: Number($("sp-cooldown").value),
+      max_trades_per_day: Number($("sp-daily").value),
+      stop_loss_atr: Number($("sp-stop").value),
+      take_profit_atr: Number($("sp-target").value),
+      max_spread_atr_pct: Number($("sp-spread").value),
+      max_atr_ratio_pct: Number($("sp-volatility").value),
+      max_slippage_atr_pct: Number($("sp-slippage").value),
+      adaptive_learning: $("sp-adaptive").checked,
+      learning_direction_override: $("sp-direction").checked,
+      structure_confirmation: $("sp-structure").checked
+    };
+    if (!isFinite(p.risk_per_trade) || p.risk_per_trade <= 0 || p.risk_per_trade > 0.02 ||
+        !Number.isInteger(p.max_positions) || p.max_positions < 1 || p.max_positions > 5 ||
+        !Number.isInteger(p.symbol_cooldown_seconds) || p.symbol_cooldown_seconds < 0 || p.symbol_cooldown_seconds > 7200 ||
+        !Number.isInteger(p.max_trades_per_day) || p.max_trades_per_day < 1 || p.max_trades_per_day > 100 ||
+        p.risk_per_trade * p.max_positions > 0.05 ||
+        p.stop_loss_atr < 0.5 || p.stop_loss_atr > 8 || p.take_profit_atr < 0.5 || p.take_profit_atr > 12 ||
+        p.max_spread_atr_pct < 1 || p.max_spread_atr_pct > 100 ||
+        p.max_atr_ratio_pct < 110 || p.max_atr_ratio_pct > 1000 ||
+        p.max_slippage_atr_pct < 1 || p.max_slippage_atr_pct > 50) {
+      toast("Check the values. Per-trade risk is capped at 2%, positions at 5, and planned strategy risk at 5%.", "err"); return;
+    }
+    var profiles = Object.assign({}, (S.settings && S.settings.strategy_profiles) || {});
+    profiles[mode] = p;
+    var settings = Object.assign({}, S.settings || {}, { mode: mode, strategy_profiles: profiles,
+      risk_per_trade: p.risk_per_trade, max_positions: p.max_positions,
+      symbol_cooldown_seconds: p.symbol_cooldown_seconds, max_trades_per_day: p.max_trades_per_day,
+      stop_loss_atr: p.stop_loss_atr, take_profit_atr: p.take_profit_atr,
+      max_spread_atr_pct: p.max_spread_atr_pct, max_atr_ratio_pct: p.max_atr_ratio_pct,
+      max_slippage_atr_pct: p.max_slippage_atr_pct });
+    try {
+      var result = await call("/api/accounts/" + encodeURIComponent(label) + "/settings", "PUT", { settings: settings });
+      S.settings = result.settings || settings;
+      toast(mode.replace("_", " ").toUpperCase() + " settings saved for " + label);
+      showStrategyProfile(mode);
+      await refreshAccountData();
+    } catch (e) { toast(e.message, "err"); }
   }
 
   async function saveSettings(extra) {
@@ -10460,6 +10718,12 @@ _PORTAL_JS = r"""(function () {
   document.querySelectorAll('#nav-bar button').forEach(function (btn) {
     btn.addEventListener('click', function () { showSection(btn.getAttribute('data-sec')); });
   });
+  document.querySelectorAll('[data-open-sec]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var target = btn.getAttribute('data-open-sec');
+      if (target) showSection(target);
+    });
+  });
 
   $('acct-select').addEventListener('change', function () {
     S.selected = $('acct-select').value;
@@ -10485,8 +10749,18 @@ _PORTAL_JS = r"""(function () {
   $('btn-close-all').addEventListener('click', closeAllPositions);
   $('btn-close-all-ov').addEventListener('click', closeAllPositions);
 
+  document.querySelectorAll("[data-profile-mode]").forEach(function (btn) {
+    btn.addEventListener("click", function () { showStrategyProfile(btn.getAttribute("data-profile-mode")); });
+  });
+  $("form-strategy-profile").addEventListener("submit", function (e) { e.preventDefault(); saveStrategyProfile(); });
+
   document.querySelectorAll('[data-set-mode]').forEach(function (btn) {
     btn.addEventListener('click', function () { setMode(btn.getAttribute('data-set-mode')); });
+  });
+  document.querySelectorAll('[data-strategy-action]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      strategyEngineAction(btn.getAttribute('data-strategy'), btn.getAttribute('data-strategy-action'));
+    });
   });
   document.querySelectorAll('[data-sm-stage]').forEach(function (btn) {
     btn.addEventListener('click', function () { setScalpMoneyStage(btn.getAttribute('data-sm-stage')); });
@@ -10929,7 +11203,7 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
   <button class="btn ghost sm" id="btn-signout" type="button">Sign out</button>
 </div></header>
 <nav class="nav-bar" id="nav-bar" aria-label="Dashboard sections">
-  <button type="button" data-sec="overview" class="active">Overview</button>
+  <button type="button" data-sec="overview" class="active">Home</button>
   <button type="button" data-sec="accounts">Accounts</button>
   <button type="button" data-sec="strategies">Strategies</button>
   <button type="button" data-sec="positions">Positions</button>
@@ -10962,6 +11236,17 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
         <div class="stat"><div class="k">Equity</div><div class="v" id="st-equity">—</div></div>
         <div class="stat"><div class="k">Floating P&amp;L</div><div class="v" id="st-floating">—</div></div>
         <div class="stat"><div class="k">Open positions</div><div class="v" id="st-poscount">—</div></div>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="acct-head"><h3>Workspace shortcuts</h3><p class="muted">Open the main tools for this account.</p></div>
+      <div class="row" style="flex-wrap:wrap">
+        <button class="btn sm" type="button" data-open-sec="strategies">Strategy engines</button>
+        <button class="btn sm" type="button" data-open-sec="charts">Charts</button>
+        <button class="btn sm" type="button" data-open-sec="backtest">Backtesting</button>
+        <button class="btn sm" type="button" data-open-sec="risk">Risk settings</button>
+        <button class="btn sm" type="button" data-open-sec="settings">Account settings</button>
+        <button class="btn sm" type="button" data-open-sec="performance">Performance</button>
       </div>
     </div>
     <div class="grid2">
@@ -11022,10 +11307,35 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
     <div class="panel">
       <div class="acct-head"><h2>Strategy centre</h2><p class="muted" id="st-acct-label">Select an account first.</p></div>
       <div class="grid2" id="strategy-cards">
-        <div class="strategy-card" data-mode="scalp"><div class="name">Scalp</div><div class="desc">Short-horizon entries with tight risk. Uses scalp signal quality and ATR-based stops.</div><div class="row"><button class="btn sm" data-set-mode="scalp" type="button">Use Scalp</button></div></div>
-        <div class="strategy-card" data-mode="day"><div class="name">Day Trading</div><div class="desc">Intraday holds with session-aware filters and wider cooldowns.</div><div class="row"><button class="btn sm" data-set-mode="day" type="button">Use Day</button></div></div>
-        <div class="strategy-card" data-mode="swing"><div class="name">Swing Trading</div><div class="desc">Multi-bar trend following with ADX and higher timeframe context.</div><div class="row"><button class="btn sm" data-set-mode="swing" type="button">Use Swing</button></div></div>
-        <div class="strategy-card" data-mode="scalp_money"><div class="name">Scalp Money</div><div class="desc">Independent multi-stage strategy (A / B / C) with its own learning and basket logic.</div><div class="row"><button class="btn sm" data-set-mode="scalp_money" type="button">Use Scalp Money</button></div></div>
+        <div class="strategy-card" data-mode="scalp"><div class="name">Scalp</div><div class="desc">Short-horizon entries with tight risk. Uses scalp signal quality and ATR-based stops.</div><div class="row"><button class="btn sm" data-set-mode="scalp" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="scalp" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="scalp" type="button">Pause</button><span class="muted" data-strategy-status="scalp">Stopped</span></div></div>
+        <div class="strategy-card" data-mode="day"><div class="name">Day Trading</div><div class="desc">Intraday holds with session-aware filters and wider cooldowns.</div><div class="row"><button class="btn sm" data-set-mode="day" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="day" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="day" type="button">Pause</button><span class="muted" data-strategy-status="day">Stopped</span></div></div>
+        <div class="strategy-card" data-mode="swing"><div class="name">Swing Trading</div><div class="desc">Multi-bar trend following with ADX and higher timeframe context.</div><div class="row"><button class="btn sm" data-set-mode="swing" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="swing" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="swing" type="button">Pause</button><span class="muted" data-strategy-status="swing">Stopped</span></div></div>
+        <div class="strategy-card" data-mode="scalp_money"><div class="name">Scalp Money</div><div class="desc">Independent multi-stage strategy (A / B / C) with its own learning and basket logic.</div><div class="row"><button class="btn sm" data-set-mode="scalp_money" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="scalp_money" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="scalp_money" type="button">Pause</button><span class="muted" data-strategy-status="scalp_money">Stopped</span></div></div>
+      </div>
+      <div class="panel" style="margin-top:14px">
+        <div class="acct-head"><div><h3>Individual strategy settings</h3><p class="muted">Each strategy saves its own configuration to this account.</p></div><span class="badge b-demo">ACCOUNT-SCOPED</span></div>
+        <div class="row" id="strategy-profile-tabs" style="margin:10px 0;flex-wrap:wrap">
+          <button class="btn sm" type="button" data-profile-mode="scalp">Scalp</button>
+          <button class="btn sm ghost" type="button" data-profile-mode="day">Day</button>
+          <button class="btn sm ghost" type="button" data-profile-mode="swing">Swing</button>
+          <button class="btn sm ghost" type="button" data-profile-mode="scalp_money">Scalp Money</button>
+        </div>
+        <form id="form-strategy-profile" class="fgrid" novalidate>
+          <div class="f"><label for="sp-risk">Risk per trade (%)</label><input id="sp-risk" type="number" min="0.01" max="2" step="0.01" value="0.5"></div>
+          <div class="f"><label for="sp-positions">Maximum open positions</label><input id="sp-positions" type="number" min="1" max="5" step="1" value="2"></div>
+          <div class="f"><label for="sp-cooldown">Symbol cooldown (seconds)</label><input id="sp-cooldown" type="number" min="0" max="7200" step="30" value="180"></div>
+          <div class="f"><label for="sp-daily">Maximum trades per day</label><input id="sp-daily" type="number" min="1" max="100" step="1" value="10"></div>
+          <div class="f"><label for="sp-stop">Stop loss (ATR)</label><input id="sp-stop" type="number" min="0.5" max="8" step="0.1" value="2"></div>
+          <div class="f"><label for="sp-target">Take profit (ATR)</label><input id="sp-target" type="number" min="0.5" max="12" step="0.1" value="3"></div>
+          <div class="f"><label for="sp-spread">Maximum spread (% ATR)</label><input id="sp-spread" type="number" min="1" max="100" step="1" value="20"></div>
+          <div class="f"><label for="sp-volatility">Volatility ceiling (% ATR)</label><input id="sp-volatility" type="number" min="110" max="1000" step="10" value="250"></div>
+          <div class="f"><label for="sp-slippage">Maximum slippage (% ATR)</label><input id="sp-slippage" type="number" min="1" max="50" step="1" value="10"></div>
+          <div class="f"><label class="toggle"><span>Adaptive learning</span><input id="sp-adaptive" type="checkbox" checked></label></div>
+          <div class="f"><label class="toggle"><span>Learning direction override</span><input id="sp-direction" type="checkbox" checked></label></div>
+          <div class="f"><label class="toggle"><span>Structure confirmation</span><input id="sp-structure" type="checkbox"></label></div>
+          <div class="f" style="align-self:end"><button class="btn" type="submit">Save this strategy's settings</button></div>
+        </form>
+        <p class="muted" id="sp-help" style="margin-top:10px">Risk controls remain subject to the server's hard safety limits.</p>
       </div>
     </div>
     <div class="panel" id="scalp-money-panel">
@@ -11167,7 +11477,7 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
   <!-- BACKTEST -->
   <section class="sec" id="sec-backtest">
     <div class="panel">
-      <div class="acct-head"><h2>Backtesting</h2><p class="muted">Historical replay using the selected account&apos;s broker data.</p></div>
+      <div class="acct-head"><div><h2>Backtesting</h2><p class="muted">Historical replay using the selected account&apos;s broker data.</p></div><button class="btn sm ghost" type="button" data-open-sec="settings">Backtest &amp; strategy settings</button></div>
       <form id="form-backtest" class="fgrid" novalidate>
         <div class="f"><label for="bt-sym">Symbol</label><input id="bt-sym" value="EURUSD" maxlength="20"></div>
         <div class="f"><label for="bt-strategy">Strategy</label>
