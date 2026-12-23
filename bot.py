@@ -6995,6 +6995,10 @@ def normalize_account_settings(raw):
                     "adaptive_learning", "learning_direction_override", "structure_confirmation"):
             if key in active_profile:
                 merged[key] = active_profile[key]
+        if "max_positions" in active_profile:
+            strategy_caps = dict(merged.get("strategy_max_positions") or ACCOUNT_SETTING_DEFAULTS["strategy_max_positions"])
+            strategy_caps[mode_key] = active_profile["max_positions"]
+            merged["strategy_max_positions"] = strategy_caps
     out = dict(merged)
     risk = _fin(merged["risk_per_trade"])
     out["risk_per_trade"] = risk if risk and 0 < risk <= HARD_MAX_RISK_PER_TRADE else ACCOUNT_SETTING_DEFAULTS["risk_per_trade"]
@@ -8870,6 +8874,10 @@ async def multi_save_settings(account_label: str, r: MultiSettingsRequest, reque
     if isinstance(active_profile, dict):
         for key, value in active_profile.items():
             settings[key] = value
+        if "max_positions" in active_profile:
+            strategy_caps = dict(settings.get("strategy_max_positions") or ACCOUNT_SETTING_DEFAULTS["strategy_max_positions"])
+            strategy_caps[mode_hint] = int(active_profile["max_positions"])
+            settings["strategy_max_positions"] = strategy_caps
     try: risk = float(settings.get("risk_per_trade", .005)); count = int(settings.get("max_positions", 1))
     except (TypeError, ValueError): raise HTTPException(400, "Invalid risk settings")
     max_risk = .02
