@@ -10598,6 +10598,12 @@ _PORTAL_JS = r"""(function () {
   document.querySelectorAll('#nav-bar button').forEach(function (btn) {
     btn.addEventListener('click', function () { showSection(btn.getAttribute('data-sec')); });
   });
+  document.querySelectorAll('[data-open-sec]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var target = btn.getAttribute('data-open-sec');
+      if (target) showSection(target);
+    });
+  });
 
   $('acct-select').addEventListener('change', function () {
     S.selected = $('acct-select').value;
@@ -11072,7 +11078,7 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
   <button class="btn ghost sm" id="btn-signout" type="button">Sign out</button>
 </div></header>
 <nav class="nav-bar" id="nav-bar" aria-label="Dashboard sections">
-  <button type="button" data-sec="overview" class="active">Overview</button>
+  <button type="button" data-sec="overview" class="active">Home</button>
   <button type="button" data-sec="accounts">Accounts</button>
   <button type="button" data-sec="strategies">Strategies</button>
   <button type="button" data-sec="positions">Positions</button>
@@ -11105,6 +11111,17 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
         <div class="stat"><div class="k">Equity</div><div class="v" id="st-equity">—</div></div>
         <div class="stat"><div class="k">Floating P&amp;L</div><div class="v" id="st-floating">—</div></div>
         <div class="stat"><div class="k">Open positions</div><div class="v" id="st-poscount">—</div></div>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="acct-head"><h3>Workspace shortcuts</h3><p class="muted">Open the main tools for this account.</p></div>
+      <div class="row" style="flex-wrap:wrap">
+        <button class="btn sm" type="button" data-open-sec="strategies">Strategy engines</button>
+        <button class="btn sm" type="button" data-open-sec="charts">Charts</button>
+        <button class="btn sm" type="button" data-open-sec="backtest">Backtesting</button>
+        <button class="btn sm" type="button" data-open-sec="risk">Risk settings</button>
+        <button class="btn sm" type="button" data-open-sec="settings">Account settings</button>
+        <button class="btn sm" type="button" data-open-sec="performance">Performance</button>
       </div>
     </div>
     <div class="grid2">
@@ -11335,7 +11352,7 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
   <!-- BACKTEST -->
   <section class="sec" id="sec-backtest">
     <div class="panel">
-      <div class="acct-head"><h2>Backtesting</h2><p class="muted">Historical replay using the selected account&apos;s broker data.</p></div>
+      <div class="acct-head"><div><h2>Backtesting</h2><p class="muted">Historical replay using the selected account&apos;s broker data.</p></div><button class="btn sm ghost" type="button" data-open-sec="settings">Backtest &amp; strategy settings</button></div>
       <form id="form-backtest" class="fgrid" novalidate>
         <div class="f"><label for="bt-sym">Symbol</label><input id="bt-sym" value="EURUSD" maxlength="20"></div>
         <div class="f"><label for="bt-strategy">Strategy</label>
