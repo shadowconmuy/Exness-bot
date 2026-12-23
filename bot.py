@@ -7567,7 +7567,9 @@ class AccountEngine:
             if self._stop.is_set():
                 break
             positions = self.db.list_positions(self.user_id, self.account_label)
-            if len([p for p in positions if not p.get("pending_close")]) >= settings["max_positions"]:
+            strategy_open = [p for p in positions if not p.get("pending_close")
+                              and str(p.get("strategy", "scalp")).lower() == mode]
+            if len(strategy_open) >= strategy_max_positions_for(settings, mode):
                 break
             outcome = self._try_open(sig, settings, equity, start, today)
             if outcome:
@@ -10279,6 +10281,22 @@ _PORTAL_JS = r"""(function () {
   function applyStatus(st) {
     if (!st) return;
     if (st.settings) applyAccountData({ settings: st.settings });
+    var active = st.strategy_running || (st.engine && st.engine.strategy_running) || {};
+    var details = st.strategy_status || (st.engine && st.engine.strategy_status) || {};
+    ['scalp', 'day', 'swing', 'scalp_money'].forEach(function (name) {
+      var el = document.querySelector('[data-strategy-status="' + name + '"]');
+      if (!el) return;
+      var running = !!active[name];
+      var detail = details[name] || {};
+      el.textContent = running ? 'Running' : 'Paused';
+      if (detail.last_error) el.textContent += ' · ' + String(detail.last_error).slice(0, 90);
+      el.className = running ? 'badge b-run' : 'muted';
+    });
+    var labels = ['Scalp', 'Day', 'Swing', 'Scalp Money'];
+    $('ov-strategy').textContent = labels.map(function (label, i) {
+      var key = ['scalp', 'day', 'swing', 'scalp_money'][i];
+      return label + ': ' + (active[key] ? 'RUNNING' : 'PAUSED');
+    }).join(' · ');
   }
 
   function fillPositionsTable(positions, tableId, emptyId) {
