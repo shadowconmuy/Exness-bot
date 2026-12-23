@@ -7054,10 +7054,15 @@ class AccountEngine:
         self.learning = LearningScope(self.user_id, self.account_label)
         self.state.setdefault("positions", []); self.state.setdefault("running", False)
         self.state.setdefault("cycles", 0)
+        self.state.setdefault("strategy_running", {name: False for name in STRATEGY_TIMEFRAME_SECONDS})
+        self.state.setdefault("strategy_status", {name: {"running": False, "last_scan_at": None, "last_error": ""} for name in STRATEGY_TIMEFRAME_SECONDS})
 
     # ---------------- lifecycle ----------------
-    def start(self):
-        """Verify everything, then start the worker thread. Raises EngineStartRefused on any failure."""
+    def start(self, strategy=None):
+        """Start the account supervisor and enable one strategy or all four strategy workers."""
+        allowed = tuple(STRATEGY_TIMEFRAME_SECONDS)
+        if strategy is not None and str(strategy).lower() not in allowed:
+            raise EngineStartRefused("Unknown strategy")
         if _execution_disabled():
             raise EngineStartRefused("Order execution is disabled by EXNESSBOT_DISABLE_EXECUTION")
         if self._platform_halted():
@@ -7069,19 +7074,49 @@ class AccountEngine:
         if not check.ok:
             raise EngineStartRefused(check.reason)
         with self.lock:
-            if self._thread and self._thread.is_alive():
-                return False
+            active = self.state.setdefault("strategy_running", {name: False for name in allowed})
+            if strategy is None:
+                for name in allowed: active[name] = True
+            else:
+                active[str(strategy).lower()] = True
+            for name in allowed:
+                self.state.setdefault("strategy_status", {}).setdefault(name, {})["running"] = bool(active.get(name))
             self._stop.clear()
+            alive = bool(self._thread and self._thread.is_alive())
             self.state.update(running=True, halt_reason="", account_mode=check.mode,
                               live_trading_enabled=bool(check.mode == "live"))
-            self._thread = threading.Thread(target=self._run, name=f"engine-{self.user_id}-{self.account_label}", daemon=True)
-            self._thread.start()
-        self.db.audit("engine_started", self.user_id, self.account_label, {"mode": check.mode})
+            if not alive:
+                self._thread = threading.Thread(target=self._run, name=f"engine-{self.user_id}-{self.account_label}", daemon=True)
+                self._thread.start()
+        self.db.audit("strategy_engine_started", self.user_id, self.account_label,
+                      {"strategy": str(strategy).lower() if strategy else "all", "mode": check.mode})
         return True
 
+    def stop_strategy(self, strategy, timeout=15):
+        name = str(strategy or "").lower()
+        if name not in STRATEGY_TIMEFRAME_SECONDS:
+            raise ValueError("Unknown strategy")
+        with self.lock:
+            active = self.state.setdefault("strategy_running", {})
+            active[name] = False
+            self.state.setdefault("strategy_status", {}).setdefault(name, {})["running"] = False
+            if any(bool(active.get(key)) for key in STRATEGY_TIMEFRAME_SECONDS):
+                return True
+            self._stop.set()
+        thread = self._thread
+        if thread and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=max(0.0, float(timeout)))
+        alive = bool(thread and thread.is_alive())
+        with self.lock: self.state["running"] = alive
+        return not alive
+
     def stop(self, timeout=15):
-        """Request shutdown; never reports stopped while the worker is still alive."""
+        """Stop all strategy workers and the shared account supervisor."""
         self._stop.set()
+        with self.lock:
+            for name in STRATEGY_TIMEFRAME_SECONDS:
+                self.state.setdefault("strategy_running", {})[name] = False
+                self.state.setdefault("strategy_status", {}).setdefault(name, {})["running"] = False
         thread = self._thread
         if thread and thread is not threading.current_thread() and thread.is_alive():
             thread.join(timeout=max(0.0, float(timeout)))
@@ -7111,6 +7146,9 @@ class AccountEngine:
         finally:
             with self.lock:
                 self.state["running"] = False
+                for name in STRATEGY_TIMEFRAME_SECONDS:
+                    self.state.setdefault("strategy_running", {})[name] = False
+                    self.state.setdefault("strategy_status", {}).setdefault(name, {})["running"] = False
 
     def _halt(self, reason, *, stop=True):
         self.state["halt_reason"] = reason
@@ -7209,7 +7247,21 @@ class AccountEngine:
                     self.state["halt_reason"] = self._entries_blocked
                 return
             self.state["halt_reason"] = ""
-            self._scan_and_enter(positions, equity, start, today, check)
+            active = self.state.get("strategy_running") or {}
+            # One account supervisor owns reconciliation, position management and the shared
+            # order lock. Each strategy has its own settings profile and learning gate.
+            for strategy_name in ("scalp", "day", "swing", "scalp_money"):
+                if not active.get(strategy_name) or self._stop.is_set():
+                    continue
+                status = self.state.setdefault("strategy_status", {}).setdefault(strategy_name, {})
+                status.update(running=True, last_scan_at=int(self._clock()), last_error="")
+                try:
+                    self._scan_and_enter(positions, equity, start, today, check, strategy=strategy_name)
+                except Exception as exc:
+                    status["last_error"] = _redact_diagnostic_text(f"{type(exc).__name__}: {exc}")
+                    self.state["last_error"] = status["last_error"]
+                positions = self.db.list_positions(self.user_id, self.account_label)
+                self.state["positions"] = positions
 
     def _read_equity(self, account):
         snap = _with_retry(self.client.get_trading_snapshot, sleep=self._sleep, stop=self._stop)
@@ -7453,8 +7505,13 @@ class AccountEngine:
                 self._record_management(p, "Broker-confirmed ATR trailing stop", stop_loss=proposed, r_multiple=round(r_mult, 3))
 
     # ---------------- entry scan ----------------
-    def _scan_and_enter(self, positions, equity, start, today, check):
-        settings = normalize_account_settings(self.db.get_settings(self.user_id, self.account_label))
+    def _scan_and_enter(self, positions, equity, start, today, check, strategy=None):
+        raw_settings = self.db.get_settings(self.user_id, self.account_label)
+        mode = str(strategy or (raw_settings or {}).get("mode", "scalp")).lower()
+        if mode not in STRATEGY_TIMEFRAME_SECONDS: return
+        strategy_settings = dict(raw_settings or {})
+        strategy_settings["mode"] = mode
+        settings = normalize_account_settings(strategy_settings)
         mode = settings["mode"]
         instruments = _with_retry(self.client.get_instruments, sleep=self._sleep, stop=self._stop)
         symbols = discover_tradable_symbols(self.client, instruments)
@@ -8737,6 +8794,34 @@ async def multi_snapshot(account_label: str, request: Request):
 def _public_state(state):
     return {k: v for k, v in dict(state).items() if k not in ("critical_untracked_position",) or v}
 
+@app.post("/api/accounts/{account_label}/strategies/{strategy}/start")
+async def multi_strategy_start(account_label: str, strategy: str, request: Request):
+    user, label, _meta = _owned_account(request, account_label)
+    name = str(strategy or "").lower()
+    if name not in STRATEGY_TIMEFRAME_SECONDS: raise HTTPException(404, "Unknown strategy")
+    if not demo_execution_ready(): raise HTTPException(503, "Account execution is disabled on this server")
+    try:
+        runtime = _MULTI_RUNTIMES.get(user["id"], label)
+        runtime.engine.start(name)
+        runtime.running = True
+        return {"ok": True, "running": True, "strategy": name,
+                "strategy_running": dict(runtime.state.get("strategy_running") or {})}
+    except EngineStartRefused as exc: raise HTTPException(403, str(exc))
+    except Exception as exc: raise HTTPException(400, "Could not start strategy: " + _redact_diagnostic_text(exc))
+
+@app.post("/api/accounts/{account_label}/strategies/{strategy}/stop")
+async def multi_strategy_stop(account_label: str, strategy: str, request: Request):
+    user, label, _meta = _owned_account(request, account_label)
+    name = str(strategy or "").lower()
+    if name not in STRATEGY_TIMEFRAME_SECONDS: raise HTTPException(404, "Unknown strategy")
+    runtime = _MULTI_RUNTIMES.peek(user["id"], label)
+    if not runtime: return {"ok": True, "strategy": name, "running": False}
+    stopped = runtime.engine.stop_strategy(name)
+    runtime.running = runtime.engine.is_running()
+    if not stopped: raise HTTPException(409, "Supervisor is still completing a broker request")
+    return {"ok": True, "strategy": name, "running": False,
+            "strategy_running": dict(runtime.state.get("strategy_running") or {})}
+
 @app.post("/api/accounts/{account_label}/engine/start")
 async def multi_engine_start(account_label: str, request: Request):
     user, label, meta = _owned_account(request, account_label)
@@ -8806,7 +8891,9 @@ async def multi_account_status(account_label: str, request: Request):
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     return {"account_label": label, "account_mode": meta["account_mode"],
             "live_authorized": bool(meta["live_trading_enabled"] and meta["live_confirmed_at"]),
-            "running": bool(runtime and runtime.engine.is_running()), "engine": state,
+            "running": bool(runtime and runtime.engine.is_running()),
+            "strategy_running": dict(state.get("strategy_running") or {name: False for name in STRATEGY_TIMEFRAME_SECONDS}),
+            "strategy_status": dict(state.get("strategy_status") or {}), "engine": state,
             "emergency_stopped": control["emergency_stopped"], "emergency_source": control.get("emergency_source"),
             "platform_halt": app_database.get_platform_control("trading_halt", False) not in (False, None), "daily_risk": app_database.get_daily_risk(user["id"], today, label),
             "unresolved_orders": app_database.list_order_intents(user["id"], label, active_only=True),
@@ -10318,6 +10405,17 @@ _PORTAL_JS = r"""(function () {
     } catch (e) { toast(e.message, 'err'); }
   }
 
+  async function strategyEngineAction(strategy, action) {
+    var label = selectedLabel();
+    if (!label) { toast('Select an account first', 'warn'); return; }
+    if (!['scalp', 'day', 'swing', 'scalp_money'].includes(strategy)) return;
+    try {
+      await call('/api/accounts/' + encodeURIComponent(label) + '/strategies/' + strategy + '/' + action, 'POST', {});
+      toast(strategy.replace('_', ' ') + (action === 'start' ? ' started' : ' paused'));
+      await refreshAccountData();
+    } catch (e) { toast(e.message, 'err'); }
+  }
+
   async function emergencyStop() {
     var label = selectedLabel();
     if (!label) { toast('Select an account first', 'warn'); return; }
@@ -10636,6 +10734,11 @@ _PORTAL_JS = r"""(function () {
 
   document.querySelectorAll('[data-set-mode]').forEach(function (btn) {
     btn.addEventListener('click', function () { setMode(btn.getAttribute('data-set-mode')); });
+  });
+  document.querySelectorAll('[data-strategy-action]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      strategyEngineAction(btn.getAttribute('data-strategy'), btn.getAttribute('data-strategy-action'));
+    });
   });
   document.querySelectorAll('[data-sm-stage]').forEach(function (btn) {
     btn.addEventListener('click', function () { setScalpMoneyStage(btn.getAttribute('data-sm-stage')); });
@@ -11182,10 +11285,10 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
     <div class="panel">
       <div class="acct-head"><h2>Strategy centre</h2><p class="muted" id="st-acct-label">Select an account first.</p></div>
       <div class="grid2" id="strategy-cards">
-        <div class="strategy-card" data-mode="scalp"><div class="name">Scalp</div><div class="desc">Short-horizon entries with tight risk. Uses scalp signal quality and ATR-based stops.</div><div class="row"><button class="btn sm" data-set-mode="scalp" type="button">Use Scalp</button></div></div>
-        <div class="strategy-card" data-mode="day"><div class="name">Day Trading</div><div class="desc">Intraday holds with session-aware filters and wider cooldowns.</div><div class="row"><button class="btn sm" data-set-mode="day" type="button">Use Day</button></div></div>
-        <div class="strategy-card" data-mode="swing"><div class="name">Swing Trading</div><div class="desc">Multi-bar trend following with ADX and higher timeframe context.</div><div class="row"><button class="btn sm" data-set-mode="swing" type="button">Use Swing</button></div></div>
-        <div class="strategy-card" data-mode="scalp_money"><div class="name">Scalp Money</div><div class="desc">Independent multi-stage strategy (A / B / C) with its own learning and basket logic.</div><div class="row"><button class="btn sm" data-set-mode="scalp_money" type="button">Use Scalp Money</button></div></div>
+        <div class="strategy-card" data-mode="scalp"><div class="name">Scalp</div><div class="desc">Short-horizon entries with tight risk. Uses scalp signal quality and ATR-based stops.</div><div class="row"><button class="btn sm" data-set-mode="scalp" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="scalp" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="scalp" type="button">Pause</button><span class="muted" data-strategy-status="scalp">Stopped</span></div></div>
+        <div class="strategy-card" data-mode="day"><div class="name">Day Trading</div><div class="desc">Intraday holds with session-aware filters and wider cooldowns.</div><div class="row"><button class="btn sm" data-set-mode="day" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="day" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="day" type="button">Pause</button><span class="muted" data-strategy-status="day">Stopped</span></div></div>
+        <div class="strategy-card" data-mode="swing"><div class="name">Swing Trading</div><div class="desc">Multi-bar trend following with ADX and higher timeframe context.</div><div class="row"><button class="btn sm" data-set-mode="swing" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="swing" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="swing" type="button">Pause</button><span class="muted" data-strategy-status="swing">Stopped</span></div></div>
+        <div class="strategy-card" data-mode="scalp_money"><div class="name">Scalp Money</div><div class="desc">Independent multi-stage strategy (A / B / C) with its own learning and basket logic.</div><div class="row"><button class="btn sm" data-set-mode="scalp_money" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="scalp_money" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="scalp_money" type="button">Pause</button><span class="muted" data-strategy-status="scalp_money">Stopped</span></div></div>
       </div>
       <div class="panel" style="margin-top:14px">
         <div class="acct-head"><div><h3>Individual strategy settings</h3><p class="muted">Each strategy saves its own configuration to this account.</p></div><span class="badge b-demo">ACCOUNT-SCOPED</span></div>
