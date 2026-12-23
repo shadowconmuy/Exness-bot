@@ -9516,6 +9516,24 @@ _PORTAL_CSS = r"""body{background:var(--bg)}
 .learning-card{min-width:0}
 .learning-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:12px}
 .learning-detail{white-space:pre-line;line-height:1.55;margin:12px 0 0}
+.portal-context{display:flex;align-items:flex-end;justify-content:space-between;gap:14px;padding:4px 2px 2px}
+.portal-eyebrow{font-size:10px;letter-spacing:.16em;font-weight:800;color:var(--muted)}
+.portal-context-title{font-size:clamp(20px,3vw,27px);font-weight:800;letter-spacing:-.04em;margin-top:3px}
+.portal-context-meta{font-size:11px;color:var(--muted);text-align:right}
+.table-tools{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:12px 0;flex-wrap:wrap}
+.table-search{width:min(100%,360px);min-height:40px;border:1px solid var(--line2);border-radius:10px;background:var(--panel2);color:var(--text);padding:9px 12px;font:inherit;font-size:13px;outline:none}
+.table-search:focus{border-color:var(--green);box-shadow:0 0 0 3px rgba(36,220,151,.1)}
+table.sortable thead th{cursor:pointer;user-select:none}
+table.sortable thead th:hover{color:var(--green)}
+table.sortable thead th[data-sort-dir="asc"]::after{content:" ↑";color:var(--green)}
+table.sortable thead th[data-sort-dir="desc"]::after{content:" ↓";color:var(--green)}
+.data tbody tr{transition:background .16s ease}
+.data tbody tr:hover{background:rgba(36,220,151,.045)}
+.panel{transition:border-color .18s ease,transform .18s ease}
+.panel:focus-within{border-color:var(--line2)}
+.user-bottom-nav button{transition:color .16s ease,background .16s ease}
+@media(max-width:560px){.portal-context{align-items:flex-start;flex-direction:column;gap:4px}.portal-context-meta{text-align:left}.table-tools{align-items:stretch}.table-search{width:100%}}
+
 #sec-charts .chart-box{min-height:300px}
 #sec-positions .scroll,#sec-history .scroll{overflow-x:auto}
 #sec-performance #equity-chart-wrap{min-height:240px}
@@ -10082,6 +10100,9 @@ _PORTAL_JS = r"""(function () {
   function showSection(name) {
     S.section = name;
     store('exb_section', name);
+    var pageNames={overview:'Home',charts:'Charts',positions:'Open positions',performance:'Performance',settings:'Settings',accounts:'Accounts',strategies:'Strategy centre',history:'Trade history',scanner:'Market scanner',backtest:'Backtesting',news:'News & calendar',risk:'Risk management',activity:'Activity log',learning:'Strategy Learning'};
+    if($('portal-page-title'))$('portal-page-title').textContent=pageNames[name]||'Trading workspace';
+    if($('portal-context-meta'))$('portal-context-meta').textContent=selectedLabel()?'Selected account · '+selectedLabel():'Select an account to begin';
     document.querySelectorAll('.sec').forEach(function (el) {
       el.classList.toggle('active', el.id === 'sec-' + name);
     });
@@ -10448,6 +10469,41 @@ _PORTAL_JS = r"""(function () {
     }).join(' · ');
   }
 
+  function filterPortalRows(inputId, tableId, countId) {
+    var input=$(inputId), table=$(tableId), count=$(countId);
+    if(!input||!table)return;
+    var q=String(input.value||'').trim().toLowerCase(), rows=Array.from(table.querySelectorAll('tbody tr')), shown=0;
+    rows.forEach(function(row){var match=!q||row.textContent.toLowerCase().indexOf(q)>=0;row.style.display=match?'':'none';if(match)shown++;});
+    if(count)count.textContent=q?(shown+' of '+rows.length+' shown'):(rows.length+' records');
+  }
+  function sortPortalTable(table, column, direction) {
+    var body=table&&table.querySelector('tbody');if(!body)return;
+    var rows=Array.from(body.querySelectorAll('tr'));
+    rows.sort(function(a,b){
+      var x=(a.children[column]&&a.children[column].textContent||'').trim();
+      var y=(b.children[column]&&b.children[column].textContent||'').trim();
+      var nx=Number(x.replace(/[^0-9.-]/g,'')),ny=Number(y.replace(/[^0-9.-]/g,''));
+      var cmp=x!==''&&y!==''&&isFinite(nx)&&isFinite(ny)?nx-ny:x.localeCompare(y,undefined,{numeric:true,sensitivity:'base'});
+      return direction==='desc'?-cmp:cmp;
+    });
+    rows.forEach(function(row){body.appendChild(row);});
+  }
+  function bindPremiumTables() {
+    [['pos-search','pos-table','pos-count-label'],['hist-search','hist-table','hist-count-label'],['activity-search','activity-log',null]].forEach(function(item){
+      var input=$(item[0]);if(input)input.addEventListener('input',function(){
+        if(item[1]==='activity-log'){
+          var q=input.value.toLowerCase();
+          Array.from($(item[1]).children).forEach(function(row){row.style.display=!q||row.textContent.toLowerCase().includes(q)?'':'none';});
+        } else filterPortalRows(item[0],item[1],item[2]);
+      });
+    });
+    document.querySelectorAll('table.sortable thead th').forEach(function(th,index){
+      th.setAttribute('tabindex','0');th.setAttribute('aria-label',(th.textContent.trim()||'Column')+'; activate to sort');
+      var activate=function(){var table=th.closest('table'),next=th.getAttribute('data-sort-dir')==='asc'?'desc':'asc';table.querySelectorAll('thead th').forEach(function(x){x.removeAttribute('data-sort-dir');});th.setAttribute('data-sort-dir',next);sortPortalTable(table,index,next);};
+      th.addEventListener('click',activate);th.addEventListener('keydown',function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();activate();}});
+    });
+  }
+
   function fillPositionsTable(positions, tableId, emptyId) {
     var tb = $(tableId) && $(tableId).querySelector('tbody');
     var empty = $(emptyId);
@@ -10480,6 +10536,7 @@ _PORTAL_JS = r"""(function () {
       );
       tb.appendChild(tr);
     });
+    if(tableId==='pos-table')filterPortalRows('pos-search','pos-table','pos-count-label');
   }
 
   function fillHistoryTable(trades) {
@@ -10505,6 +10562,7 @@ _PORTAL_JS = r"""(function () {
         h('td', { text: t.strategy || t.mode || '—' })
       ));
     });
+    filterPortalRows('hist-search','hist-table','hist-count-label');
   }
 
   function renderLogs(logs) {
@@ -10886,6 +10944,7 @@ _PORTAL_JS = r"""(function () {
     S.selected = $('acct-select').value;
     store('exb_active_account', S.selected || null);
     renderNavAccountHint();
+    if($('portal-context-meta'))$('portal-context-meta').textContent='Selected account · '+S.selected;
     refreshAccountData();
   });
 
@@ -10894,6 +10953,7 @@ _PORTAL_JS = r"""(function () {
     location.replace('/login');
   });
 
+  bindPremiumTables();
   $('btn-refresh-all').addEventListener('click', function () { refreshAccountData(); loadAccounts(); });
   $('btn-refresh-pos').addEventListener('click', function () { refreshAccountData(); });
   $('btn-refresh-hist').addEventListener('click', function () { refreshAccountData(); });
@@ -11389,6 +11449,7 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
 </div>
 <main class="page">
   <div class="banner" id="banner" role="status"></div>
+  <div class="portal-context"><div><span class="portal-eyebrow">TRADING WORKSPACE</span><div class="portal-context-title" id="portal-page-title">Home</div></div><div class="portal-context-meta" id="portal-context-meta">Select an account to begin</div></div>
 
   <!-- OVERVIEW -->
   <section class="sec active" id="sec-overview">
@@ -11545,7 +11606,8 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
           <button class="btn sm danger" id="btn-close-all" type="button">Close all</button>
         </div>
       </div>
-      <div class="scroll"><table class="data" id="pos-table"><thead><tr><th>Symbol</th><th>Side</th><th>Lots</th><th>Entry</th><th>Current</th><th>P&amp;L</th><th></th></tr></thead><tbody></tbody></table></div>
+      <div class="table-tools"><input id="pos-search" class="table-search" type="search" placeholder="Search symbol or side…" aria-label="Search open positions"><span class="muted" id="pos-count-label">All open positions</span></div>
+      <div class="scroll"><table class="data sortable" id="pos-table"><thead><tr><th>Symbol</th><th>Side</th><th>Lots</th><th>Entry</th><th>Current</th><th>P&amp;L</th><th></th></tr></thead><tbody></tbody></table></div>
       <div class="empty hidden" id="pos-empty">No open positions on this account.</div>
     </div>
   </section>
@@ -11554,7 +11616,8 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
   <section class="sec" id="sec-history">
     <div class="panel">
       <div class="acct-head"><h2>Trade history</h2><button class="btn sm ghost" id="btn-refresh-hist" type="button">Refresh</button></div>
-      <div class="scroll"><table class="data" id="hist-table"><thead><tr><th>Time</th><th>Symbol</th><th>Side</th><th>Lots</th><th>P&amp;L</th><th>Strategy</th></tr></thead><tbody></tbody></table></div>
+      <div class="table-tools"><input id="hist-search" class="table-search" type="search" placeholder="Search symbol, side or strategy…" aria-label="Search trade history"><span class="muted" id="hist-count-label">Recent closed trades</span></div>
+      <div class="scroll"><table class="data sortable" id="hist-table"><thead><tr><th>Time</th><th>Symbol</th><th>Side</th><th>Lots</th><th>P&amp;L</th><th>Strategy</th></tr></thead><tbody></tbody></table></div>
       <div class="empty hidden" id="hist-empty">No closed trades recorded for this account yet.</div>
     </div>
   </section>
@@ -11712,6 +11775,7 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
   <section class="sec" id="sec-activity">
     <div class="panel">
       <div class="acct-head"><h2>Activity log</h2><button class="btn sm ghost" id="btn-refresh-log" type="button">Refresh</button></div>
+      <div class="table-tools"><input id="activity-search" class="table-search" type="search" placeholder="Search account activity…" aria-label="Search activity log"></div>
       <div class="log-list" id="activity-log"><div class="empty">Select an account to load activity.</div></div>
     </div>
   </section>
