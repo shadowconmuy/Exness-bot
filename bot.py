@@ -7092,6 +7092,18 @@ class AccountEngine:
                       {"strategy": str(strategy).lower() if strategy else "all", "mode": check.mode})
         return True
 
+    def pause_strategy(self, strategy):
+        """Pause entries for one strategy while keeping the account supervisor alive."""
+        name = str(strategy or "").lower()
+        if name not in STRATEGY_TIMEFRAME_SECONDS:
+            raise ValueError("Unknown strategy")
+        with self.lock:
+            self.state.setdefault("strategy_running", {})[name] = False
+            self.state.setdefault("strategy_status", {}).setdefault(name, {}).update(
+                running=False, control_state="paused"
+            )
+        return True
+
     def stop_strategy(self, strategy, timeout=15):
         name = str(strategy or "").lower()
         if name not in STRATEGY_TIMEFRAME_SECONDS:
@@ -8810,6 +8822,7 @@ async def multi_strategy_start(account_label: str, strategy: str, request: Reque
         runtime = _MULTI_RUNTIMES.get(user["id"], label)
         runtime.engine.start(name)
         runtime.running = True
+        runtime.state.setdefault("strategy_status", {}).setdefault(name, {})["control_state"] = "running"
         return {"ok": True, "running": True, "strategy": name,
                 "strategy_running": dict(runtime.state.get("strategy_running") or {})}
     except EngineStartRefused as exc: raise HTTPException(403, str(exc))
@@ -8822,10 +8835,25 @@ async def multi_strategy_stop(account_label: str, strategy: str, request: Reques
     if name not in STRATEGY_TIMEFRAME_SECONDS: raise HTTPException(404, "Unknown strategy")
     runtime = _MULTI_RUNTIMES.peek(user["id"], label)
     if not runtime: return {"ok": True, "strategy": name, "running": False}
+    runtime.engine.pause_strategy(name)
+    runtime.running = runtime.engine.is_running()
+    runtime.state.setdefault("strategy_status", {}).setdefault(name, {})["control_state"] = "paused"
+    return {"ok": True, "strategy": name, "running": False,
+            "strategy_running": dict(runtime.state.get("strategy_running") or {})}
+
+@app.post("/api/accounts/{account_label}/strategies/{strategy}/end")
+async def multi_strategy_end(account_label: str, strategy: str, request: Request):
+    """End new entries for one strategy without force-closing its existing positions."""
+    user, label, _meta = _owned_account(request, account_label)
+    name = str(strategy or "").lower()
+    if name not in STRATEGY_TIMEFRAME_SECONDS: raise HTTPException(404, "Unknown strategy")
+    runtime = _MULTI_RUNTIMES.peek(user["id"], label)
+    if not runtime: return {"ok": True, "strategy": name, "running": False, "control_state": "ended"}
     stopped = runtime.engine.stop_strategy(name)
     runtime.running = runtime.engine.is_running()
     if not stopped: raise HTTPException(409, "Supervisor is still completing a broker request")
-    return {"ok": True, "strategy": name, "running": False,
+    runtime.state.setdefault("strategy_status", {}).setdefault(name, {})["control_state"] = "ended"
+    return {"ok": True, "strategy": name, "running": False, "control_state": "ended",
             "strategy_running": dict(runtime.state.get("strategy_running") or {})}
 
 @app.post("/api/accounts/{account_label}/engine/start")
@@ -9460,7 +9488,64 @@ _PORTAL_CSS = r"""body{background:var(--bg)}
 .nav-bar button{flex:none;height:34px;padding:0 12px;border-radius:999px;border:1px solid var(--line2);background:transparent;color:var(--muted);font:600 12px/1 inherit;letter-spacing:.04em;text-transform:uppercase;cursor:pointer;white-space:nowrap}
 .nav-bar button:hover{color:var(--text);border-color:var(--green2)}
 .nav-bar button.active{color:#04140c;background:var(--green);border-color:var(--green)}
-.page{position:relative;z-index:1;max-width:1280px;margin:0 auto;padding:clamp(12px,2.5vw,24px);display:grid;gap:14px}
+/* User portal navigation follows the owner's five-slot bottom layout.
+   The user portal keeps its own colors, typography and component styling. */
+.user-bottom-nav{position:fixed;left:0;right:0;bottom:0;z-index:90;display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:0;padding:7px max(6px,env(safe-area-inset-left)) calc(7px + env(safe-area-inset-bottom));background:rgba(8,16,21,.97);border-top:1px solid var(--line);backdrop-filter:blur(16px)}
+.user-bottom-nav button{min-width:0;min-height:48px;border:0;border-right:1px solid var(--line);border-radius:0;background:transparent;color:var(--muted);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;font:600 10px/1.15 inherit;cursor:pointer}
+.user-bottom-nav button:last-child{border-right:0}
+.user-bottom-nav button .nav-icon{font-size:17px;line-height:1.1}
+.user-bottom-nav button.active{color:var(--green);background:rgba(36,220,151,.07);box-shadow:inset 0 2px 0 var(--green)}
+.user-more-menu{display:none;position:fixed;right:10px;bottom:76px;z-index:95;width:min(240px,calc(100vw - 20px));padding:7px;background:var(--panel);border:1px solid var(--line);border-radius:14px;box-shadow:0 18px 48px rgba(0,0,0,.45)}
+.user-more-menu.open{display:grid;grid-template-columns:1fr;gap:4px}
+.user-more-menu button{width:100%;padding:12px 13px;text-align:left;border:0;border-radius:9px;background:transparent;color:var(--text);font:600 13px inherit;cursor:pointer}
+.user-more-menu button:hover,.user-more-menu button.active{background:rgba(36,220,151,.1);color:var(--green)}
+.page{padding-bottom:108px}
+@media(min-width:900px){.user-bottom-nav{left:50%;right:auto;transform:translateX(-50%);width:min(720px,calc(100vw - 40px));border:1px solid var(--line);border-bottom:0;border-radius:16px 16px 0 0}.user-more-menu{right:max(20px,calc((100vw - 720px)/2))}}
+@media(max-width:420px){.user-bottom-nav button{font-size:9px}.user-bottom-nav button .nav-icon{font-size:16px}}
+.home-strategy-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.home-strategy-card,.home-strategy-panel .strategy-card{min-width:0}
+.home-strategy-panel .strategy-card{display:flex;flex-direction:column;gap:10px}
+.home-strategy-panel .strategy-card .row{display:flex;flex-wrap:wrap;gap:7px}
+.home-strategy-panel .strategy-card .badge{align-self:flex-start}
+.home-scanner-panel{order:3}
+.home-scan-row{display:grid;grid-template-columns:34px minmax(0,1fr) auto;align-items:center;gap:10px;padding:11px 4px;border-bottom:1px solid var(--line)}
+.home-scan-row:last-child{border-bottom:0}
+.home-scan-rank{color:var(--muted);font-size:12px;font-weight:700}
+.home-scan-score{font-variant-numeric:tabular-nums;font-weight:700}
+.learning-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.learning-card{min-width:0}
+.learning-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:12px}
+.learning-detail{white-space:pre-line;line-height:1.55;margin:12px 0 0}
+.premium-disclosure summary{display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;list-style:none;font-weight:750}
+.premium-disclosure summary::-webkit-details-marker{display:none}
+.premium-disclosure summary::after{content:"+";font-size:20px;color:var(--green);line-height:1}
+.premium-disclosure[open] summary::after{content:"−"}
+.premium-disclosure .dbody{padding-top:14px}
+.portal-context{display:flex;align-items:flex-end;justify-content:space-between;gap:14px;padding:4px 2px 2px}
+.portal-eyebrow{font-size:10px;letter-spacing:.16em;font-weight:800;color:var(--muted)}
+.portal-context-title{font-size:clamp(20px,3vw,27px);font-weight:800;letter-spacing:-.04em;margin-top:3px}
+.portal-context-meta{font-size:11px;color:var(--muted);text-align:right}
+.table-tools{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:12px 0;flex-wrap:wrap}
+.table-search{width:min(100%,360px);min-height:40px;border:1px solid var(--line2);border-radius:10px;background:var(--panel2);color:var(--text);padding:9px 12px;font:inherit;font-size:13px;outline:none}
+.table-search:focus{border-color:var(--green);box-shadow:0 0 0 3px rgba(36,220,151,.1)}
+table.sortable thead th{cursor:pointer;user-select:none}
+#strategy-performance-table{min-width:620px}
+table.sortable thead th:hover{color:var(--green)}
+table.sortable thead th[data-sort-dir="asc"]::after{content:" ↑";color:var(--green)}
+table.sortable thead th[data-sort-dir="desc"]::after{content:" ↓";color:var(--green)}
+.data tbody tr{transition:background .16s ease}
+.data tbody tr:hover{background:rgba(36,220,151,.045)}
+.panel{transition:border-color .18s ease,transform .18s ease}
+.panel:focus-within{border-color:var(--line2)}
+.user-bottom-nav button{transition:color .16s ease,background .16s ease}
+@media(max-width:560px){.portal-context{align-items:flex-start;flex-direction:column;gap:4px}.portal-context-meta{text-align:left}.table-tools{align-items:stretch}.table-search{width:100%}}
+
+#sec-charts .chart-box{min-height:300px}
+#sec-positions .scroll,#sec-history .scroll{overflow-x:auto}
+#sec-performance #equity-chart-wrap{min-height:240px}
+@media(max-width:680px){.home-strategy-grid,.learning-grid{grid-template-columns:1fr}.home-strategy-panel .strategy-card .row .btn{flex:1 1 auto}.learning-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+.page{position:relative;z-index:1;max-width:1280px;margin:0 auto;padding:clamp(12px,2.5vw,24px);display:grid;gap:14px}.page{padding-bottom:calc(clamp(12px,2.5vw,24px) + 108px)}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:clamp(14px,3vw,20px);min-width:0;box-shadow:0 18px 50px rgba(0,0,0,.35)}
 .panel h2,.panel h3{margin:0 0 4px;letter-spacing:-.01em}.panel h2{font-size:18px}.panel h3{font-size:15px}
 .muted{color:var(--muted);font-size:13px}
@@ -10021,14 +10106,28 @@ _PORTAL_JS = r"""(function () {
   function showSection(name) {
     S.section = name;
     store('exb_section', name);
+    var pageNames={overview:'Home',charts:'Charts',positions:'Open positions',performance:'Performance',settings:'Settings',accounts:'Accounts',strategies:'Strategy centre',history:'Trade history',scanner:'Market scanner',backtest:'Backtesting',news:'News & calendar',risk:'Risk management',activity:'Activity log',learning:'Strategy Learning'};
+    if($('portal-page-title'))$('portal-page-title').textContent=pageNames[name]||'Trading workspace';
+    if($('portal-context-meta'))$('portal-context-meta').textContent=selectedLabel()?'Selected account · '+selectedLabel():'Select an account to begin';
     document.querySelectorAll('.sec').forEach(function (el) {
       el.classList.toggle('active', el.id === 'sec-' + name);
     });
-    document.querySelectorAll('#nav-bar button').forEach(function (btn) {
+    document.querySelectorAll('#nav-bar button[data-sec]').forEach(function (btn) {
       btn.classList.toggle('active', btn.getAttribute('data-sec') === name);
+    });
+    var moreMenu = $('user-more-menu');
+    var moreButton = $('btn-more-nav');
+    if (moreMenu) moreMenu.classList.remove('open');
+    if (moreButton) {
+      moreButton.classList.toggle('active', !['overview','charts','positions','performance','settings'].includes(name));
+      moreButton.setAttribute('aria-expanded', 'false');
+    }
+    document.querySelectorAll('[data-more-sec]').forEach(function (btn) {
+      btn.classList.toggle('active', btn.getAttribute('data-more-sec') === name);
     });
     if (name !== 'accounts' && selectedLabel()) refreshAccountData();
     if (name === 'charts' && selectedLabel()) loadChart();
+    if (name === 'overview' && selectedLabel()) renderUserScanner();
   }
 
   function setBadge(el, text, cls) {
@@ -10191,7 +10290,9 @@ _PORTAL_JS = r"""(function () {
     try {
       var learn = await call('/api/accounts/' + encodeURIComponent(label) + '/learning');
       applyLearning(learn);
+      renderLearningCentre(learn);
     } catch (e) { /* unavailable */ }
+    if (S.section === 'overview') await renderUserScanner();
     try {
       var st = await call('/api/accounts/' + encodeURIComponent(label) + '/status');
       applyStatus(st);
@@ -10282,25 +10383,150 @@ _PORTAL_JS = r"""(function () {
     el.textContent = parts.length ? parts.join(' · ') : 'Learning data loaded.';
   }
 
+  function renderStrategyPerformance(learn) {
+    var table=$('strategy-performance-table'),body=table&&table.querySelector('tbody');if(!body)return;
+    body.innerHTML='';
+    var score=learn&&learn.scorecard||{},names=['scalp','day','swing','scalp_money'];
+    names.forEach(function(name){
+      var c=score[name]||{},m=c.r_metrics||{},label=name==='scalp_money'?'Scalp Money':name.charAt(0).toUpperCase()+name.slice(1);
+      var evidence=c.weak?'Needs review':(m.sample?'Evidence available':'Collecting data');
+      body.appendChild(h('tr',null,
+        h('td',{text:label}),
+        h('td',{text:String(m.sample==null?'—':m.sample)}),
+        h('td',{text:m.win_rate_pct==null?'—':fmt(m.win_rate_pct,1)+'%'}),
+        h('td',{text:m.expectancy_r==null?'—':fmt(m.expectancy_r,3)+'R'}),
+        h('td',{text:m.profit_factor_r==null?'—':fmt(m.profit_factor_r,2)}),
+        h('td',{text:evidence})
+      ));
+    });
+  }
+
+  function renderLearningCentre(learn) {
+    var root = $('learning-overview'), log = $('learning-decisions');
+    if (!root || !log) return;
+    renderStrategyPerformance(learn);
+    var status = learn && learn.status || {}, strategies = status.strategies || {};
+    var score = learn && learn.scorecard || {}, names = ['scalp','day','swing','scalp_money'];
+    root.innerHTML = '';
+    names.forEach(function (name) {
+      var st = strategies[name] || {}, card = score[name] || {}, m = card.r_metrics || {};
+      var val = st.validation || {}, direction = st.direction_learning || {};
+      var title = name === 'scalp_money' ? 'Scalp Money' : name.charAt(0).toUpperCase() + name.slice(1);
+      var metrics = h('div', {'class':'learning-metrics'},
+        h('div', {'class':'stat'},h('div',{'class':'k',text:'Verified closes'}),h('div',{'class':'v',text:String(m.sample != null ? m.sample : st.stored_trades || 0)})),
+        h('div', {'class':'stat'},h('div',{'class':'k',text:'Win rate'}),h('div',{'class':'v',text:m.win_rate_pct != null ? fmt(m.win_rate_pct,1)+'%' : '—'})),
+        h('div', {'class':'stat'},h('div',{'class':'k',text:'Expectancy'}),h('div',{'class':'v',text:m.expectancy_r != null ? fmt(m.expectancy_r,3)+'R' : 'Collecting data'})),
+        h('div', {'class':'stat'},h('div',{'class':'k',text:'Profit factor'}),h('div',{'class':'v',text:m.profit_factor_r != null ? fmt(m.profit_factor_r,2) : '—'}))
+      );
+      var detail = [];
+      if (val.status) detail.push('Validation: ' + String(val.status));
+      if (val.reason) detail.push(String(val.reason));
+      if (direction.summary) detail.push(String(direction.summary));
+      if (direction.buy_samples != null || direction.sell_samples != null) detail.push('Directional evidence: '+(direction.buy_samples||0)+' BUY · '+(direction.sell_samples||0)+' SELL · '+(direction.ready_contexts||0)+' validated contexts (24 per side required).');
+      if (Array.isArray(st.context_warnings) && st.context_warnings.length) detail.push('Context warnings: ' + st.context_warnings.slice(0,3).join(' · '));
+      if (card.weak) detail.push('Evidence warning: this strategy currently meets the system weak-performance criteria.');
+      var setup = st.setup_performance || {};
+      if (name === 'scalp_money') ['trend_pullback','range_breakout','liquidity_sweep'].forEach(function(k){
+        var x=setup[k]||{}; detail.push(k.replace(/_/g,' ')+': '+(x.sample||0)+' closes · expectancy '+(x.expectancy_r == null ? '—' : fmt(x.expectancy_r,3)+'R'));
+      });
+      root.appendChild(h('div', {'class':'panel learning-card'},
+        h('div', {'class':'acct-head'},h('h3',{text:title}),h('span',{'class':'badge '+(card.weak?'b-stop':'b-demo'),text:card.weak?'Needs review':(st.mode||'Learning')})),
+        metrics,
+        h('p', {'class':'muted learning-detail',text:detail.length?detail.join('\n'):'No validated learning conclusions yet. The strategy is collecting verified outcomes.'})
+      ));
+    });
+    log.innerHTML = '';
+    var decisions = Array.isArray(learn && learn.decisions) ? learn.decisions.slice(0,20) : [];
+    if (!decisions.length) log.appendChild(h('div',{'class':'empty',text:'No learning decisions recorded yet.'}));
+    decisions.forEach(function(d){
+      var name=String(d.strategy||'strategy').replace(/_/g,' ');
+      var detail=d.detail||{};
+      var msg=detail.reason||detail.summary||detail.message||d.decision||'Learning decision recorded';
+      if(d.symbol)msg=String(d.symbol)+' · '+msg;
+      log.appendChild(h('div',{'class':'log-item'},h('strong',{text:name}),h('span',{text:String(msg).slice(0,260)})));
+    });
+  }
+
+  async function renderUserScanner() {
+    var root=$('home-scan-list'), meta=$('home-scan-meta'), label=selectedLabel();
+    if(!root)return;
+    if(!label){root.innerHTML='<div class="empty">Select an account to load scanner results.</div>';return;}
+    root.innerHTML='<div class="empty">Scanning this account…</div>';
+    try {
+      var d=await call('/api/accounts/'+encodeURIComponent(label)+'/scanner');
+      var rows=Array.isArray(d.ranking)?d.ranking:[];
+      root.innerHTML='';
+      if(!rows.length){root.appendChild(h('div',{'class':'empty',text:'No qualifying markets returned by the scanner.'}));}
+      rows.slice(0,8).forEach(function(r,i){
+        var row=h('div',{'class':'home-scan-row'},
+          h('span',{'class':'home-scan-rank',text:String(i+1)}),
+          h('strong',{text:String(r.symbol||'—')}),
+          h('span',{'class':'home-scan-score',text:fmt(r.net,2)})
+        );
+        root.appendChild(row);
+      });
+      if(meta)meta.textContent='Checked '+(d.scanned_batch==null?'—':d.scanned_batch)+' instruments · '+(d.cached?'cached':'updated now');
+    } catch(e) {
+      root.innerHTML='';root.appendChild(h('div',{'class':'empty',text:'Scanner unavailable: '+e.message}));
+      if(meta)meta.textContent='';
+    }
+  }
+
   function applyStatus(st) {
     if (!st) return;
     if (st.settings) applyAccountData({ settings: st.settings });
     var active = st.strategy_running || (st.engine && st.engine.strategy_running) || {};
     var details = st.strategy_status || (st.engine && st.engine.strategy_status) || {};
     ['scalp', 'day', 'swing', 'scalp_money'].forEach(function (name) {
-      var el = document.querySelector('[data-strategy-status="' + name + '"]');
-      if (!el) return;
       var running = !!active[name];
       var detail = details[name] || {};
-      el.textContent = running ? 'Running' : 'Paused';
-      if (detail.last_error) el.textContent += ' · ' + String(detail.last_error).slice(0, 90);
-      el.className = running ? 'badge b-run' : 'muted';
+      var controlState = String(detail.control_state || (running ? 'running' : 'paused')).toLowerCase();
+      document.querySelectorAll('[data-strategy-status="' + name + '"]').forEach(function (el) {
+        el.textContent = running ? 'Running' : (controlState === 'ended' ? 'Ended' : 'Paused');
+        if (detail.last_error) el.textContent += ' · ' + String(detail.last_error).slice(0, 90);
+        el.className = running ? 'badge b-run' : (controlState === 'ended' ? 'badge b-stop' : 'muted');
+      });
     });
     var labels = ['Scalp', 'Day', 'Swing', 'Scalp Money'];
     $('ov-strategy').textContent = labels.map(function (label, i) {
       var key = ['scalp', 'day', 'swing', 'scalp_money'][i];
       return label + ': ' + (active[key] ? 'RUNNING' : 'PAUSED');
     }).join(' · ');
+  }
+
+  function filterPortalRows(inputId, tableId, countId) {
+    var input=$(inputId), table=$(tableId), count=$(countId);
+    if(!input||!table)return;
+    var q=String(input.value||'').trim().toLowerCase(), rows=Array.from(table.querySelectorAll('tbody tr')), shown=0;
+    rows.forEach(function(row){var match=!q||row.textContent.toLowerCase().indexOf(q)>=0;row.style.display=match?'':'none';if(match)shown++;});
+    if(count)count.textContent=q?(shown+' of '+rows.length+' shown'):(rows.length+' records');
+  }
+  function sortPortalTable(table, column, direction) {
+    var body=table&&table.querySelector('tbody');if(!body)return;
+    var rows=Array.from(body.querySelectorAll('tr'));
+    rows.sort(function(a,b){
+      var x=(a.children[column]&&a.children[column].textContent||'').trim();
+      var y=(b.children[column]&&b.children[column].textContent||'').trim();
+      var nx=Number(x.replace(/[^0-9.-]/g,'')),ny=Number(y.replace(/[^0-9.-]/g,''));
+      var cmp=x!==''&&y!==''&&isFinite(nx)&&isFinite(ny)?nx-ny:x.localeCompare(y,undefined,{numeric:true,sensitivity:'base'});
+      return direction==='desc'?-cmp:cmp;
+    });
+    rows.forEach(function(row){body.appendChild(row);});
+  }
+  function bindPremiumTables() {
+    [['pos-search','pos-table','pos-count-label'],['hist-search','hist-table','hist-count-label'],['activity-search','activity-log',null]].forEach(function(item){
+      var input=$(item[0]);if(input)input.addEventListener('input',function(){
+        if(item[1]==='activity-log'){
+          var q=input.value.toLowerCase();
+          Array.from($(item[1]).children).forEach(function(row){row.style.display=!q||row.textContent.toLowerCase().includes(q)?'':'none';});
+        } else filterPortalRows(item[0],item[1],item[2]);
+      });
+    });
+    document.querySelectorAll('table.sortable thead th').forEach(function(th,index){
+      th.setAttribute('tabindex','0');th.setAttribute('aria-label',(th.textContent.trim()||'Column')+'; activate to sort');
+      var activate=function(){var table=th.closest('table'),next=th.getAttribute('data-sort-dir')==='asc'?'desc':'asc';table.querySelectorAll('thead th').forEach(function(x){x.removeAttribute('data-sort-dir');});th.setAttribute('data-sort-dir',next);sortPortalTable(table,index,next);};
+      th.addEventListener('click',activate);th.addEventListener('keydown',function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();activate();}});
+    });
   }
 
   function fillPositionsTable(positions, tableId, emptyId) {
@@ -10335,6 +10561,7 @@ _PORTAL_JS = r"""(function () {
       );
       tb.appendChild(tr);
     });
+    if(tableId==='pos-table')filterPortalRows('pos-search','pos-table','pos-count-label');
   }
 
   function fillHistoryTable(trades) {
@@ -10360,6 +10587,7 @@ _PORTAL_JS = r"""(function () {
         h('td', { text: t.strategy || t.mode || '—' })
       ));
     });
+    filterPortalRows('hist-search','hist-table','hist-count-label');
   }
 
   function renderLogs(logs) {
@@ -10377,6 +10605,8 @@ _PORTAL_JS = r"""(function () {
       else if (/ok|filled|success|started/i.test(msg)) cls += ' ok';
       root.appendChild(h('div', { 'class': cls, text: msg }));
     });
+    var activitySearch=$('activity-search');
+    if(activitySearch){var q=activitySearch.value.toLowerCase();Array.from(root.children).forEach(function(row){row.style.display=!q||row.textContent.toLowerCase().includes(q)?'':'none';});}
   }
 
   function drawEquity(curve) {
@@ -10430,10 +10660,14 @@ _PORTAL_JS = r"""(function () {
   async function strategyEngineAction(strategy, action) {
     var label = selectedLabel();
     if (!label) { toast('Select an account first', 'warn'); return; }
-    if (!['scalp', 'day', 'swing', 'scalp_money'].includes(strategy)) return;
+    if (!['scalp', 'day', 'swing', 'scalp_money'].includes(strategy) || !['start','stop','end'].includes(action)) return;
+    if (action === 'end') {
+      var confirmed = await dialog({title:'End '+strategy.replace('_',' ')+'?',body:'This stops new entries for this strategy. Existing positions will not be force-closed. If this was the last active strategy, the account supervisor may stop managing them until another strategy is started.',confirmText:'End strategy',danger:true});
+      if (!confirmed) return;
+    }
     try {
       await call('/api/accounts/' + encodeURIComponent(label) + '/strategies/' + strategy + '/' + action, 'POST', {});
-      toast(strategy.replace('_', ' ') + (action === 'start' ? ' started' : ' paused'));
+      toast(strategy.replace('_', ' ') + (action === 'start' ? ' started' : action === 'end' ? ' ended; positions were not force-closed' : ' paused'));
       await refreshAccountData();
     } catch (e) { toast(e.message, 'err'); }
   }
@@ -10715,8 +10949,16 @@ _PORTAL_JS = r"""(function () {
   }
 
   /* ---------- events ---------- */
-  document.querySelectorAll('#nav-bar button').forEach(function (btn) {
+  document.querySelectorAll('#nav-bar button[data-sec]').forEach(function (btn) {
     btn.addEventListener('click', function () { showSection(btn.getAttribute('data-sec')); });
+  });
+  $('btn-more-nav').addEventListener('click', function () {
+    var menu = $('user-more-menu');
+    var open = menu.classList.toggle('open');
+    $('btn-more-nav').setAttribute('aria-expanded', open ? 'true' : 'false');
+  });
+  document.querySelectorAll('[data-more-sec]').forEach(function (btn) {
+    btn.addEventListener('click', function () { showSection(btn.getAttribute('data-more-sec')); });
   });
   document.querySelectorAll('[data-open-sec]').forEach(function (btn) {
     btn.addEventListener('click', function () {
@@ -10729,6 +10971,7 @@ _PORTAL_JS = r"""(function () {
     S.selected = $('acct-select').value;
     store('exb_active_account', S.selected || null);
     renderNavAccountHint();
+    if($('portal-context-meta'))$('portal-context-meta').textContent='Selected account · '+S.selected;
     refreshAccountData();
   });
 
@@ -10737,6 +10980,7 @@ _PORTAL_JS = r"""(function () {
     location.replace('/login');
   });
 
+  bindPremiumTables();
   $('btn-refresh-all').addEventListener('click', function () { refreshAccountData(); loadAccounts(); });
   $('btn-refresh-pos').addEventListener('click', function () { refreshAccountData(); });
   $('btn-refresh-hist').addEventListener('click', function () { refreshAccountData(); });
@@ -10755,12 +10999,21 @@ _PORTAL_JS = r"""(function () {
   $("form-strategy-profile").addEventListener("submit", function (e) { e.preventDefault(); saveStrategyProfile(); });
 
   document.querySelectorAll('[data-set-mode]').forEach(function (btn) {
-    btn.addEventListener('click', function () { setMode(btn.getAttribute('data-set-mode')); });
+    btn.addEventListener('click', function () {
+      showStrategyProfile(btn.getAttribute('data-set-mode'));
+      showSection('strategies');
+    });
   });
   document.querySelectorAll('[data-strategy-action]').forEach(function (btn) {
     btn.addEventListener('click', function () {
       strategyEngineAction(btn.getAttribute('data-strategy'), btn.getAttribute('data-strategy-action'));
     });
+  });
+  if ($('btn-home-scan')) $('btn-home-scan').addEventListener('click', renderUserScanner);
+  if ($('btn-refresh-learning')) $('btn-refresh-learning').addEventListener('click', async function () {
+    var label=selectedLabel(); if(!label){toast('Select an account first','warn');return;}
+    try { var learn=await call('/api/accounts/'+encodeURIComponent(label)+'/learning'); applyLearning(learn); renderLearningCentre(learn); toast('Strategy learning refreshed'); }
+    catch(e){toast(e.message,'err');}
   });
   document.querySelectorAll('[data-sm-stage]').forEach(function (btn) {
     btn.addEventListener('click', function () { setScalpMoneyStage(btn.getAttribute('data-sm-stage')); });
@@ -11202,23 +11455,28 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
   <button class="btn ghost sm" id="btn-install" type="button">Install</button>
   <button class="btn ghost sm" id="btn-signout" type="button">Sign out</button>
 </div></header>
-<nav class="nav-bar" id="nav-bar" aria-label="Dashboard sections">
-  <button type="button" data-sec="overview" class="active">Home</button>
-  <button type="button" data-sec="accounts">Accounts</button>
-  <button type="button" data-sec="strategies">Strategies</button>
-  <button type="button" data-sec="positions">Positions</button>
-  <button type="button" data-sec="history">History</button>
-  <button type="button" data-sec="performance">Performance</button>
-  <button type="button" data-sec="scanner">Scanner</button>
-  <button type="button" data-sec="charts">Charts</button>
-  <button type="button" data-sec="backtest">Backtest</button>
-  <button type="button" data-sec="news">News</button>
-  <button type="button" data-sec="risk">Risk</button>
-  <button type="button" data-sec="settings">Settings</button>
-  <button type="button" data-sec="activity">Activity</button>
+<nav class="user-bottom-nav" id="nav-bar" aria-label="Dashboard navigation">
+  <button type="button" data-sec="overview" class="active"><span class="nav-icon">⌂</span><span>Home</span></button>
+  <button type="button" data-sec="charts"><span class="nav-icon">⌁</span><span>Charts</span></button>
+  <button type="button" data-sec="positions"><span class="nav-icon">▤</span><span>Positions</span></button>
+  <button type="button" data-sec="performance"><span class="nav-icon">▥</span><span>Performance</span></button>
+  <button type="button" data-sec="settings"><span class="nav-icon">⚙</span><span>Settings</span></button>
+  <button type="button" id="btn-more-nav" aria-expanded="false"><span class="nav-icon">•••</span><span>More</span></button>
 </nav>
+<div class="user-more-menu" id="user-more-menu" aria-label="More dashboard pages">
+  <button type="button" data-more-sec="accounts">Accounts</button>
+  <button type="button" data-more-sec="strategies">Strategies</button>
+  <button type="button" data-more-sec="history">Trade history</button>
+  <button type="button" data-more-sec="scanner">Market scanner</button>
+  <button type="button" data-more-sec="backtest">Backtesting</button>
+  <button type="button" data-more-sec="news">News &amp; calendar</button>
+  <button type="button" data-more-sec="risk">Risk management</button>
+  <button type="button" data-more-sec="activity">Activity log</button>
+  <button type="button" data-more-sec="learning">Strategy Learning</button>
+</div>
 <main class="page">
   <div class="banner" id="banner" role="status"></div>
+  <div class="portal-context"><div><span class="portal-eyebrow">TRADING WORKSPACE</span><div class="portal-context-title" id="portal-page-title">Home</div></div><div class="portal-context-meta" id="portal-context-meta">Select an account to begin</div></div>
 
   <!-- OVERVIEW -->
   <section class="sec active" id="sec-overview">
@@ -11238,17 +11496,34 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
         <div class="stat"><div class="k">Open positions</div><div class="v" id="st-poscount">—</div></div>
       </div>
     </div>
-    <div class="panel">
-      <div class="acct-head"><h3>Workspace shortcuts</h3><p class="muted">Open the main tools for this account.</p></div>
-      <div class="row" style="flex-wrap:wrap">
-        <button class="btn sm" type="button" data-open-sec="strategies">Strategy engines</button>
-        <button class="btn sm" type="button" data-open-sec="charts">Charts</button>
-        <button class="btn sm" type="button" data-open-sec="backtest">Backtesting</button>
-        <button class="btn sm" type="button" data-open-sec="risk">Risk settings</button>
-        <button class="btn sm" type="button" data-open-sec="settings">Account settings</button>
-        <button class="btn sm" type="button" data-open-sec="performance">Performance</button>
+    <div class="panel home-strategy-panel">
+      <div class="acct-head"><div><h3>Strategy control centre</h3><p class="muted">Start, pause or end each strategy independently on the selected account.</p></div><span class="badge b-demo">INDEPENDENT ENGINES</span></div>
+      <div class="home-strategy-grid">
+        <div class="strategy-card"><div class="name">Scalp</div><div class="desc">Short-horizon entries and ATR-based risk controls.</div><div class="row"><button class="btn sm" data-set-mode="scalp" data-open-sec="strategies" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="scalp" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="scalp" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="scalp" type="button">End</button></div><span class="badge b-stop" data-strategy-status="scalp">Stopped</span></div>
+        <div class="strategy-card"><div class="name">Day Trading</div><div class="desc">Intraday entries with session-aware filters.</div><div class="row"><button class="btn sm" data-set-mode="day" data-open-sec="strategies" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="day" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="day" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="day" type="button">End</button></div><span class="badge b-stop" data-strategy-status="day">Stopped</span></div>
+        <div class="strategy-card"><div class="name">Swing Trading</div><div class="desc">Higher-timeframe trend and structure analysis.</div><div class="row"><button class="btn sm" data-set-mode="swing" data-open-sec="strategies" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="swing" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="swing" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="swing" type="button">End</button></div><span class="badge b-stop" data-strategy-status="swing">Stopped</span></div>
+        <div class="strategy-card"><div class="name">Scalp Money</div><div class="desc">Independent fast-scalping engine with its own learning and basket logic.</div><div class="row"><button class="btn sm" data-set-mode="scalp_money" data-open-sec="strategies" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="scalp_money" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="scalp_money" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="scalp_money" type="button">End</button></div><span class="badge b-stop" data-strategy-status="scalp_money">Stopped</span></div>
       </div>
+      <p class="muted" style="margin:10px 0 0">Pause stops new entries but keeps the account supervisor running to reconcile and manage open positions. End stops that strategy; if it was the last active strategy, the supervisor may stop too. Neither action force-closes positions.</p>
     </div>
+    <div class="panel home-scanner-panel">
+      <div class="acct-head"><div><h3>Market Scanner</h3><p class="muted">Top-ranked instruments from this account's broker connection.</p></div><div class="row"><button class="btn sm ghost" id="btn-home-scan" type="button">Refresh scan</button><button class="btn sm" type="button" data-open-sec="scanner">Full scanner</button></div></div>
+      <div id="home-scan-list"><div class="empty">Select an account to load scanner results.</div></div>
+      <p class="muted" id="home-scan-meta" style="margin:8px 0 0"></p>
+    </div>
+    <details class="panel premium-disclosure">
+      <summary><span>Workspace shortcuts</span><span class="muted">Open tools and settings</span></summary>
+      <div class="dbody">
+        <div class="row" style="flex-wrap:wrap">
+          <button class="btn sm" type="button" data-open-sec="strategies">Strategy engines</button>
+          <button class="btn sm" type="button" data-open-sec="charts">Charts</button>
+          <button class="btn sm" type="button" data-open-sec="backtest">Backtesting</button>
+          <button class="btn sm" type="button" data-open-sec="risk">Risk settings</button>
+          <button class="btn sm" type="button" data-open-sec="settings">Account settings</button>
+          <button class="btn sm" type="button" data-open-sec="performance">Performance</button>
+        </div>
+      </div>
+    </details>
     <div class="grid2">
       <div class="panel">
         <h3>Quick actions</h3>
@@ -11307,10 +11582,10 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
     <div class="panel">
       <div class="acct-head"><h2>Strategy centre</h2><p class="muted" id="st-acct-label">Select an account first.</p></div>
       <div class="grid2" id="strategy-cards">
-        <div class="strategy-card" data-mode="scalp"><div class="name">Scalp</div><div class="desc">Short-horizon entries with tight risk. Uses scalp signal quality and ATR-based stops.</div><div class="row"><button class="btn sm" data-set-mode="scalp" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="scalp" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="scalp" type="button">Pause</button><span class="muted" data-strategy-status="scalp">Stopped</span></div></div>
-        <div class="strategy-card" data-mode="day"><div class="name">Day Trading</div><div class="desc">Intraday holds with session-aware filters and wider cooldowns.</div><div class="row"><button class="btn sm" data-set-mode="day" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="day" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="day" type="button">Pause</button><span class="muted" data-strategy-status="day">Stopped</span></div></div>
-        <div class="strategy-card" data-mode="swing"><div class="name">Swing Trading</div><div class="desc">Multi-bar trend following with ADX and higher timeframe context.</div><div class="row"><button class="btn sm" data-set-mode="swing" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="swing" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="swing" type="button">Pause</button><span class="muted" data-strategy-status="swing">Stopped</span></div></div>
-        <div class="strategy-card" data-mode="scalp_money"><div class="name">Scalp Money</div><div class="desc">Independent multi-stage strategy (A / B / C) with its own learning and basket logic.</div><div class="row"><button class="btn sm" data-set-mode="scalp_money" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="scalp_money" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="scalp_money" type="button">Pause</button><span class="muted" data-strategy-status="scalp_money">Stopped</span></div></div>
+        <div class="strategy-card" data-mode="scalp"><div class="name">Scalp</div><div class="desc">Short-horizon entries with tight risk. Uses scalp signal quality and ATR-based stops.</div><div class="row"><button class="btn sm" data-set-mode="scalp" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="scalp" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="scalp" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="scalp" type="button">End</button><span class="muted" data-strategy-status="scalp">Stopped</span></div></div>
+        <div class="strategy-card" data-mode="day"><div class="name">Day Trading</div><div class="desc">Intraday holds with session-aware filters and wider cooldowns.</div><div class="row"><button class="btn sm" data-set-mode="day" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="day" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="day" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="day" type="button">End</button><span class="muted" data-strategy-status="day">Stopped</span></div></div>
+        <div class="strategy-card" data-mode="swing"><div class="name">Swing Trading</div><div class="desc">Multi-bar trend following with ADX and higher timeframe context.</div><div class="row"><button class="btn sm" data-set-mode="swing" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="swing" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="swing" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="swing" type="button">End</button><span class="muted" data-strategy-status="swing">Stopped</span></div></div>
+        <div class="strategy-card" data-mode="scalp_money"><div class="name">Scalp Money</div><div class="desc">Independent multi-stage strategy (A / B / C) with its own learning and basket logic.</div><div class="row"><button class="btn sm" data-set-mode="scalp_money" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="scalp_money" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="scalp_money" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="scalp_money" type="button">End</button><span class="muted" data-strategy-status="scalp_money">Stopped</span></div></div>
       </div>
       <div class="panel" style="margin-top:14px">
         <div class="acct-head"><div><h3>Individual strategy settings</h3><p class="muted">Each strategy saves its own configuration to this account.</p></div><span class="badge b-demo">ACCOUNT-SCOPED</span></div>
@@ -11360,7 +11635,8 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
           <button class="btn sm danger" id="btn-close-all" type="button">Close all</button>
         </div>
       </div>
-      <div class="scroll"><table class="data" id="pos-table"><thead><tr><th>Symbol</th><th>Side</th><th>Lots</th><th>Entry</th><th>Current</th><th>P&amp;L</th><th></th></tr></thead><tbody></tbody></table></div>
+      <div class="table-tools"><input id="pos-search" class="table-search" type="search" placeholder="Search symbol or side…" aria-label="Search open positions"><span class="muted" id="pos-count-label">All open positions</span></div>
+      <div class="scroll"><table class="data sortable" id="pos-table"><thead><tr><th>Symbol</th><th>Side</th><th>Lots</th><th>Entry</th><th>Current</th><th>P&amp;L</th><th></th></tr></thead><tbody></tbody></table></div>
       <div class="empty hidden" id="pos-empty">No open positions on this account.</div>
     </div>
   </section>
@@ -11369,7 +11645,8 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
   <section class="sec" id="sec-history">
     <div class="panel">
       <div class="acct-head"><h2>Trade history</h2><button class="btn sm ghost" id="btn-refresh-hist" type="button">Refresh</button></div>
-      <div class="scroll"><table class="data" id="hist-table"><thead><tr><th>Time</th><th>Symbol</th><th>Side</th><th>Lots</th><th>P&amp;L</th><th>Strategy</th></tr></thead><tbody></tbody></table></div>
+      <div class="table-tools"><input id="hist-search" class="table-search" type="search" placeholder="Search symbol, side or strategy…" aria-label="Search trade history"><span class="muted" id="hist-count-label">Recent closed trades</span></div>
+      <div class="scroll"><table class="data sortable" id="hist-table"><thead><tr><th>Time</th><th>Symbol</th><th>Side</th><th>Lots</th><th>P&amp;L</th><th>Strategy</th></tr></thead><tbody></tbody></table></div>
       <div class="empty hidden" id="hist-empty">No closed trades recorded for this account yet.</div>
     </div>
   </section>
@@ -11390,6 +11667,10 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
       <h3>Equity</h3>
       <div class="chart-box" id="equity-chart-wrap"><canvas id="equity-chart" width="800" height="200"></canvas></div>
       <div class="empty hidden" id="equity-empty">No equity history for this account yet.</div>
+    </div>
+    <div class="panel">
+      <div class="acct-head"><div><h3>Performance by strategy</h3><p class="muted">Verified closed-trade evidence, separated by engine.</p></div><button class="btn sm ghost" type="button" data-open-sec="learning">View learning</button></div>
+      <div class="scroll"><table class="data sortable" id="strategy-performance-table"><thead><tr><th>Strategy</th><th>Verified closes</th><th>Win rate</th><th>Expectancy</th><th>Profit factor</th><th>Evidence</th></tr></thead><tbody><tr><td colspan="6">Select an account to load strategy performance.</td></tr></tbody></table></div>
     </div>
   </section>
 
@@ -11457,20 +11738,30 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
     </div>
   </section>
 
+  <!-- STRATEGY LEARNING -->
+  <section class="sec" id="sec-learning">
+    <div class="panel">
+      <div class="acct-head"><div><h2>Strategy Learning</h2><p class="muted">Evidence gathered independently by each strategy on the selected account.</p></div><button class="btn sm ghost" id="btn-refresh-learning" type="button">Refresh learning</button></div>
+      <p class="muted">Learning is based on recorded, verified closed-trade outcomes. It does not increase risk, bypass safety limits or guarantee future performance.</p>
+      <div id="learning-overview" class="learning-grid"><div class="empty">Select an account to load learning evidence.</div></div>
+      <div class="panel" style="margin-top:14px"><h3>Recent learning decisions</h3><div id="learning-decisions" class="log-list"><div class="empty">No learning decisions loaded.</div></div></div>
+    </div>
+  </section>
+
   <!-- CHARTS -->
   <section class="sec" id="sec-charts">
     <div class="panel">
       <div class="acct-head"><h2>Price chart</h2><p class="muted">Closed candles from the selected account.</p></div>
-      <div class="fgrid" style="margin-bottom:12px">
+      <div class="chart-head"><span id="chart-price-label">—</span></div>
+      <div class="chart-box"><canvas id="price-chart" width="800" height="240"></canvas></div>
+      <div class="empty hidden" id="chart-empty">No candles loaded.</div>
+      <div class="fgrid" style="margin-top:14px">
         <div class="f"><label for="ch-sym">Symbol</label><input id="ch-sym" value="EURUSD" maxlength="20"></div>
         <div class="f"><label for="ch-tf">Timeframe</label>
           <select id="ch-tf"><option>M5</option><option>M15</option><option>M30</option><option selected>H1</option><option>H4</option><option>D1</option></select>
         </div>
         <div class="f" style="align-self:end"><button class="btn" id="btn-load-chart" type="button">Load chart</button></div>
       </div>
-      <div class="chart-head"><span id="chart-price-label">—</span></div>
-      <div class="chart-box"><canvas id="price-chart" width="800" height="240"></canvas></div>
-      <div class="empty hidden" id="chart-empty">No candles loaded.</div>
     </div>
   </section>
 
@@ -11517,6 +11808,7 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
   <section class="sec" id="sec-activity">
     <div class="panel">
       <div class="acct-head"><h2>Activity log</h2><button class="btn sm ghost" id="btn-refresh-log" type="button">Refresh</button></div>
+      <div class="table-tools"><input id="activity-search" class="table-search" type="search" placeholder="Search account activity…" aria-label="Search activity log"></div>
       <div class="log-list" id="activity-log"><div class="empty">Select an account to load activity.</div></div>
     </div>
   </section>
