@@ -7092,6 +7092,18 @@ class AccountEngine:
                       {"strategy": str(strategy).lower() if strategy else "all", "mode": check.mode})
         return True
 
+    def pause_strategy(self, strategy):
+        """Pause entries for one strategy while keeping the account supervisor alive."""
+        name = str(strategy or "").lower()
+        if name not in STRATEGY_TIMEFRAME_SECONDS:
+            raise ValueError("Unknown strategy")
+        with self.lock:
+            self.state.setdefault("strategy_running", {})[name] = False
+            self.state.setdefault("strategy_status", {}).setdefault(name, {}).update(
+                running=False, control_state="paused"
+            )
+        return True
+
     def stop_strategy(self, strategy, timeout=15):
         name = str(strategy or "").lower()
         if name not in STRATEGY_TIMEFRAME_SECONDS:
@@ -8823,9 +8835,8 @@ async def multi_strategy_stop(account_label: str, strategy: str, request: Reques
     if name not in STRATEGY_TIMEFRAME_SECONDS: raise HTTPException(404, "Unknown strategy")
     runtime = _MULTI_RUNTIMES.peek(user["id"], label)
     if not runtime: return {"ok": True, "strategy": name, "running": False}
-    stopped = runtime.engine.stop_strategy(name)
+    runtime.engine.pause_strategy(name)
     runtime.running = runtime.engine.is_running()
-    if not stopped: raise HTTPException(409, "Supervisor is still completing a broker request")
     runtime.state.setdefault("strategy_status", {}).setdefault(name, {})["control_state"] = "paused"
     return {"ok": True, "strategy": name, "running": False,
             "strategy_running": dict(runtime.state.get("strategy_running") or {})}
@@ -10563,7 +10574,7 @@ _PORTAL_JS = r"""(function () {
     if (!label) { toast('Select an account first', 'warn'); return; }
     if (!['scalp', 'day', 'swing', 'scalp_money'].includes(strategy) || !['start','stop','end'].includes(action)) return;
     if (action === 'end') {
-      var confirmed = await dialog({title:'End '+strategy.replace('_',' ')+'?',body:'This stops new entries for this strategy. Existing positions will remain open and continue to be managed by the account engine; none will be force-closed.',confirmText:'End strategy',danger:true});
+      var confirmed = await dialog({title:'End '+strategy.replace('_',' ')+'?',body:'This stops new entries for this strategy. Existing positions will not be force-closed. If this was the last active strategy, the account supervisor may stop managing them until another strategy is started.',confirmText:'End strategy',danger:true});
       if (!confirmed) return;
     }
     try {
@@ -10898,7 +10909,10 @@ _PORTAL_JS = r"""(function () {
   $("form-strategy-profile").addEventListener("submit", function (e) { e.preventDefault(); saveStrategyProfile(); });
 
   document.querySelectorAll('[data-set-mode]').forEach(function (btn) {
-    btn.addEventListener('click', function () { setMode(btn.getAttribute('data-set-mode')); });
+    btn.addEventListener('click', function () {
+      showStrategyProfile(btn.getAttribute('data-set-mode'));
+      showSection('strategies');
+    });
   });
   document.querySelectorAll('[data-strategy-action]').forEach(function (btn) {
     btn.addEventListener('click', function () {
@@ -11399,7 +11413,7 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
         <div class="strategy-card"><div class="name">Swing Trading</div><div class="desc">Higher-timeframe trend and structure analysis.</div><div class="row"><button class="btn sm" data-set-mode="swing" data-open-sec="strategies" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="swing" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="swing" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="swing" type="button">End</button></div><span class="badge b-stop" data-strategy-status="swing">Stopped</span></div>
         <div class="strategy-card"><div class="name">Scalp Money</div><div class="desc">Independent fast-scalping engine with its own learning and basket logic.</div><div class="row"><button class="btn sm" data-set-mode="scalp_money" data-open-sec="strategies" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="scalp_money" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="scalp_money" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="scalp_money" type="button">End</button></div><span class="badge b-stop" data-strategy-status="scalp_money">Stopped</span></div>
       </div>
-      <p class="muted" style="margin:10px 0 0">Pause and End both stop new entries. End marks the strategy as ended; neither action force-closes its existing positions.</p>
+      <p class="muted" style="margin:10px 0 0">Pause stops new entries but keeps the account supervisor running to reconcile and manage open positions. End stops that strategy; if it was the last active strategy, the supervisor may stop too. Neither action force-closes positions.</p>
     </div>
     <div class="panel home-scanner-panel">
       <div class="acct-head"><div><h3>Market Scanner</h3><p class="muted">Top-ranked instruments from this account's broker connection.</p></div><div class="row"><button class="btn sm ghost" id="btn-home-scan" type="button">Refresh scan</button><button class="btn sm" type="button" data-open-sec="scanner">Full scanner</button></div></div>
