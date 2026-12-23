@@ -5722,11 +5722,11 @@ async def _session_cookie_diagnostics(request: Request, call_next):
             lower_cookie = set_cookie.lower()
             attrs.append("Secure" if "; secure" in lower_cookie else "no-Secure")
             attrs.append("HttpOnly" if "; httponly" in lower_cookie else "no-HttpOnly")
-            match = re.search(r";\\s*samesite=([^;]+)", set_cookie, re.I)
+            match = re.search(r";\s*samesite=([^;]+)", set_cookie, re.I)
             attrs.append("SameSite=" + match.group(1).strip() if match else "SameSite=unspecified")
-            match = re.search(r";\\s*path=([^;]+)", set_cookie, re.I)
+            match = re.search(r";\s*path=([^;]+)", set_cookie, re.I)
             attrs.append("Path=" + match.group(1).strip() if match else "Path=unspecified")
-            match = re.search(r";\\s*domain=([^;]+)", set_cookie, re.I)
+            match = re.search(r";\s*domain=([^;]+)", set_cookie, re.I)
             attrs.append("Domain=" + match.group(1).strip() if match else "Domain=host-only")
         print("[session-diagnostic] path=%s status=%s cookie_in=%s session_cookie_out=%s scheme=%s forwarded_proto=%s attrs=%s" % (
             path, response.status_code, cookie_present, is_session_cookie, scheme or "n/a",
