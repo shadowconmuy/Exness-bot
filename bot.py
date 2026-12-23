@@ -10376,6 +10376,7 @@ _PORTAL_JS = r"""(function () {
       if (val.status) detail.push('Validation: ' + String(val.status));
       if (val.reason) detail.push(String(val.reason));
       if (direction.summary) detail.push(String(direction.summary));
+      if (direction.buy_samples != null || direction.sell_samples != null) detail.push('Directional evidence: '+(direction.buy_samples||0)+' BUY · '+(direction.sell_samples||0)+' SELL · '+(direction.ready_contexts||0)+' validated contexts (24 per side required).');
       if (Array.isArray(st.context_warnings) && st.context_warnings.length) detail.push('Context warnings: ' + st.context_warnings.slice(0,3).join(' · '));
       if (card.weak) detail.push('Evidence warning: this strategy currently meets the system weak-performance criteria.');
       var setup = st.setup_performance || {};
@@ -10579,7 +10580,7 @@ _PORTAL_JS = r"""(function () {
     }
     try {
       await call('/api/accounts/' + encodeURIComponent(label) + '/strategies/' + strategy + '/' + action, 'POST', {});
-      toast(strategy.replace('_', ' ') + (action === 'start' ? ' started' : action === 'end' ? ' ended; existing positions remain managed' : ' paused'));
+      toast(strategy.replace('_', ' ') + (action === 'start' ? ' started' : action === 'end' ? ' ended; positions were not force-closed' : ' paused'));
       await refreshAccountData();
     } catch (e) { toast(e.message, 'err'); }
   }
