@@ -3972,12 +3972,26 @@ def apply_account_profile_to_client(client, account):
     account = account if isinstance(account, dict) else {}
     currency = str(account.get("currency") or account.get("account_currency") or "").strip().upper()
     account_type = str(account.get("account_type") or account.get("type") or "").strip()
+    old_profile = (str(getattr(client, "account_currency", "") or "").upper(),
+                   str(getattr(client, "account_type", "") or "").lower(),
+                   bool(getattr(client, "is_cent_account", False)))
     if currency:
         client.account_currency = currency
     if account_type:
         client.account_type = account_type
     client.is_cent_account = is_cent_account(currency or getattr(client, "account_currency", ""),
                                              account_type or getattr(client, "account_type", ""))
+    new_profile = (str(getattr(client, "account_currency", "") or "").upper(),
+                   str(getattr(client, "account_type", "") or "").lower(),
+                   bool(client.is_cent_account))
+    if old_profile != new_profile:
+        # Contract sizes can differ between Standard and Cent accounts for the
+        # same symbol. Never reuse metadata fetched under the previous profile.
+        if getattr(client, "user_scoped", False):
+            client._instrument_specs = {}
+        else:
+            with _INSTRUMENT_SPECS_LOCK:
+                _INSTRUMENT_SPECS.clear()
     return client.is_cent_account
 
 
@@ -4445,6 +4459,10 @@ def refresh_equity(max_age=60):
                         settings.get("currency") or settings.get("account_currency"))
             if not currency:
                 raise RuntimeError("Exness account currency is missing; refusing to size trades using unconverted equity")
+            apply_account_profile_to_client(client, {
+                "currency": currency,
+                "account_type": account.get("account_type") or account.get("type")
+            })
             fx_to_usd = account_currency_to_usd(client, currency)
             raw_eq = state.get("equity")
             if raw_eq is None or str(raw_eq).strip() == "":
@@ -6665,6 +6683,10 @@ def debug(u: str = Depends(current_user)):
                     settings.get("currency") or settings.get("account_currency"))
         if not currency:
             raise RuntimeError("Exness account currency is missing")
+        apply_account_profile_to_client(c, {
+            "currency": currency,
+            "account_type": acct.get("account_type") or acct.get("type")
+        })
         fx_to_usd = account_currency_to_usd(c, currency)
         equity_usd, balance_usd, margin_usd = equity * fx_to_usd, balance * fx_to_usd, margin * fx_to_usd
         BOT_STATE["equity"] = equity_usd
