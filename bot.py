@@ -586,6 +586,8 @@ SESSION_SECRET = _persisted_secret()
 HARD_MAX_RISK_PER_TRADE = 0.10        # 10% maximum configured risk per trade
 HARD_MAX_OPEN_POSITIONS = 10          # per strategy (not an account-wide total)
 HARD_MAX_DAILY_LOSS_LIMIT = 0.20    # Maximum configurable daily loss per strategy
+HARD_DAILY_LOSS_LIMIT = HARD_MAX_DAILY_LOSS_LIMIT  # Legacy status compatibility only
+HARD_MAX_COMBINED_OPEN_RISK = float("inf")  # Legacy compatibility; no combined-risk ceiling
 
 def _fin(value, default=None):
     try:
@@ -4102,10 +4104,10 @@ ORDER_SUBMIT_LOCK = threading.RLock()
 STRATEGY_RISK_LOCK = threading.RLock()
 
 STRATEGY_RISK_DEFAULTS = {
-    "scalp": {"risk_per_trade_pct": 1.0, "max_positions": 2, "adaptive_mode": True, "stop_loss_atr": 1.5, "take_profit_atr": 2.0, "cooldown_seconds": 180},
-    "day": {"risk_per_trade_pct": 1.0, "max_positions": 2, "adaptive_mode": True, "stop_loss_atr": 2.0, "take_profit_atr": 3.0, "cooldown_seconds": 900},
-    "swing": {"risk_per_trade_pct": 1.0, "max_positions": 2, "adaptive_mode": True, "stop_loss_atr": 2.5, "take_profit_atr": 4.0, "cooldown_seconds": 3600},
-    "scalp_money": {"risk_per_trade_pct": 1.0, "max_positions": 2, "adaptive_mode": True, "stop_loss_atr": 1.0, "take_profit_atr": 1.5, "cooldown_seconds": 180},
+    "scalp": {"risk_per_trade_pct": 1.0, "max_positions": 2, "daily_loss_limit_pct": 5.0, "adaptive_mode": True, "stop_loss_atr": 1.5, "take_profit_atr": 2.0, "cooldown_seconds": 180},
+    "day": {"risk_per_trade_pct": 1.0, "max_positions": 2, "daily_loss_limit_pct": 5.0, "adaptive_mode": True, "stop_loss_atr": 2.0, "take_profit_atr": 3.0, "cooldown_seconds": 900},
+    "swing": {"risk_per_trade_pct": 1.0, "max_positions": 2, "daily_loss_limit_pct": 5.0, "adaptive_mode": True, "stop_loss_atr": 2.5, "take_profit_atr": 4.0, "cooldown_seconds": 3600},
+    "scalp_money": {"risk_per_trade_pct": 1.0, "max_positions": 2, "daily_loss_limit_pct": 5.0, "adaptive_mode": True, "stop_loss_atr": 1.0, "take_profit_atr": 1.5, "cooldown_seconds": 180},
 }
 def _strategy_risk_state():
     data = _load(STRATEGY_RISK_FILE, {})
@@ -4130,6 +4132,7 @@ def _strategy_risk_state():
             "consecutive_losses": losses, "paused_until": paused_until,
             "risk_per_trade_pct": bounded("risk_per_trade_pct", defaults["risk_per_trade_pct"], 0.1, HARD_MAX_RISK_PER_TRADE * 100.0),
             "max_positions": max(1, min(10, max_positions)),
+            "daily_loss_limit_pct": bounded("daily_loss_limit_pct", defaults["daily_loss_limit_pct"], 0.1, 20.0),
             "basket_tp_rr": bounded("basket_tp_rr", 1.0, 0.5, 3.0),
             "adaptive_mode": True if "adaptive_mode" not in item else (item.get("adaptive_mode") is not False),
             "stop_loss_atr": bounded("stop_loss_atr", defaults["stop_loss_atr"], 0.5, 8.0),
@@ -5105,7 +5108,8 @@ class Engine:
                     equity=eq, day_start_equity=BOT_STATE.get("day_start_equity") or eq,
                     positions=BOT_STATE["positions"], requested_risk=risk,
                     max_positions=int(risk_profile.get("max_positions") or HARD_MAX_OPEN_POSITIONS),
-                    strategy=strategy, strategy_daily_loss_fraction=_sm_loss)
+                    strategy=strategy, strategy_daily_loss_fraction=_sm_loss,
+                    daily_limit=float(risk_profile.get("daily_loss_limit_pct", 5.0)) / 100.0)
             if not _decision.allowed:
                 print(f"[exec skip] {sym}: mandatory risk limit: {_decision.reason}")
                 return
@@ -5950,6 +5954,7 @@ class StrategyRiskReq(BaseModel):
     stop_loss_atr: Optional[float] = None
     take_profit_atr: Optional[float] = None
     cooldown_seconds: Optional[int] = None
+    daily_loss_limit_pct: Optional[float] = None
 
 @app.get("/api/strategy-risk/{strategy}")
 def get_strategy_risk(strategy: str, u: str = Depends(current_user)):
@@ -5963,7 +5968,7 @@ def set_strategy_risk(strategy: str, r: StrategyRiskReq, u: str = Depends(curren
         raise HTTPException(403, "Connect and verify an Exness DEMO or REAL account before changing strategy risk settings.")
     if strategy not in STRATEGY_RISK_DEFAULTS:
         raise HTTPException(404, "Unknown strategy.")
-    if all(getattr(r, key) is None for key in ("risk_per_trade_pct", "max_positions", "basket_tp_rr", "adaptive_mode", "stop_loss_atr", "take_profit_atr", "cooldown_seconds")):
+    if all(getattr(r, key) is None for key in ("risk_per_trade_pct", "max_positions", "basket_tp_rr", "adaptive_mode", "stop_loss_atr", "take_profit_atr", "cooldown_seconds", "daily_loss_limit_pct")):
         raise HTTPException(400, "Provide at least one strategy setting.")
     with STRATEGY_RISK_LOCK:
         state = _strategy_risk_state()
@@ -5977,6 +5982,11 @@ def set_strategy_risk(strategy: str, r: StrategyRiskReq, u: str = Depends(curren
             if not 1 <= int(r.max_positions) <= 10:
                 raise HTTPException(400, "Strategy maximum positions must be between 1 and 10.")
             item["max_positions"] = int(r.max_positions)
+        if r.daily_loss_limit_pct is not None:
+            daily = float(r.daily_loss_limit_pct)
+            if not math.isfinite(daily) or not 0.1 <= daily <= 20.0:
+                raise HTTPException(400, "Strategy daily loss limit must be between 0.1% and 20%.")
+            item["daily_loss_limit_pct"] = round(daily, 2)
         if r.basket_tp_rr is not None:
             rr=float(r.basket_tp_rr)
             if not math.isfinite(rr) or not 0.5 <= rr <= 3.0:
