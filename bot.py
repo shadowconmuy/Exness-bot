@@ -7010,20 +7010,23 @@ class BrokerVerification:
     reason: str = ""
     mode: Optional[str] = None            # 'demo' | 'live' as stated BY THE BROKER
     account: dict = field(default_factory=dict)
+    transient: bool = False
 
-def verify_broker_account(client, saved_meta, *, for_execution=True):
-    """Fresh broker check used before authorizing, starting and each account-supervisor cycle.
+def verify_broker_account(client, saved_meta, *, for_execution=True, fresh=True):
+    """Verify the broker-reported account mode and status.
 
-    The saved mode is never trusted on its own: the broker must state is_demo, the statement must
-    match the saved mode, the account must be active and trading-enabled, and a REAL account also
-    needs the operator permission plus this account's explicit authorization."""
+    Execution checks remain fresh by default. Read-only dashboard checks may use the
+    short-lived account-details cache to avoid repeatedly hitting Exness during polling."""
     if not saved_meta or saved_meta.get("account_mode") not in ("demo", "live"):
         return BrokerVerification(False, "Account is not saved or has an invalid mode")
     try:
         try:
-            account = client.get_account(fresh=True)          # bypass the short response cache
+            account = client.get_account(fresh=fresh)
         except TypeError:
             account = client.get_account()
+    except BrokerTransientError as exc:
+        return BrokerVerification(False, "Broker account temporarily unavailable: " + _redact_diagnostic_text(exc),
+                                  transient=True)
     except Exception as exc:
         return BrokerVerification(False, "Broker account could not be verified: " + _redact_diagnostic_text(exc))
     if not isinstance(account, dict) or not isinstance(account.get("is_demo"), bool):
@@ -8953,10 +8956,15 @@ async def multi_snapshot(account_label: str, request: Request):
     user, label, meta = _owned_account(request, account_label)
     try:
         runtime = _MULTI_RUNTIMES.get(user["id"], label)
-        check = verify_broker_account(runtime.client, meta, for_execution=False)
+        # Dashboard polling is read-only: reuse the 120-second account-details cache.
+        # Engine start/supervisor authorization checks continue to request fresh broker data.
+        check = verify_broker_account(runtime.client, meta, for_execution=False, fresh=False)
         if not check.ok:
-            raise HTTPException(403, check.reason)
-        snap = runtime.client.get_trading_snapshot()
+            raise HTTPException(503 if check.transient else 403, check.reason)
+        try:
+            snap = runtime.client.get_trading_snapshot()
+        except BrokerTransientError as exc:
+            raise HTTPException(503, "Exness data temporarily unavailable: " + _redact_diagnostic_text(exc))
         account_state = snap.get("account_state") if isinstance(snap.get("account_state"), dict) else {}
         account_settings = check.account.get("settings") if isinstance(check.account.get("settings"), dict) else {}
         currency = str(check.account.get("currency") or check.account.get("account_currency")
