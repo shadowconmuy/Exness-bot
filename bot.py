@@ -220,8 +220,8 @@ def _al_state_file(path):
 
 class LearningScope:
     """Shared learning for one user across that user's DEMO and REAL accounts.
-    Account-specific trade ledgers and decision audits remain separate; only verified
-    strategy outcomes are pooled. The user ID is always part of the database key."""
+    Trade ledgers remain account-specific; verified strategy outcomes and learning-decision
+    audits are pooled only within this user. The user ID remains part of every database key."""
     __slots__ = ("user_id", "account_label", "learning_label")
     def __init__(self, user_id, account_label):
         self.user_id = int(user_id)
