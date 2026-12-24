@@ -7147,6 +7147,11 @@ class AccountEngine:
         self._thread = None
         self._cycle_lock = threading.Lock()
         self._order_lock = threading.Lock()       # serializes the final risk check + broker submission
+        # All four strategy workers share one verified instrument universe per cycle.
+        # This avoids four concurrent Exness instrument-list/conditions sweeps.
+        self._discovery_lock = threading.Lock()
+        self._cycle_symbols = None
+        self._cycle_discovery_error = None
         self._scan_symbol = None; self._scan_day = None; self._scan_offset = 0
         self._scalp_scan_offset = 0
         self._entries_blocked = ""                 # reason entries are blocked this cycle ('' = open)
@@ -7662,6 +7667,33 @@ class AccountEngine:
                 p.update(sl=proposed, trailing_stop_active=True)
                 self._record_management(p, "Broker-confirmed ATR trailing stop", stop_loss=proposed, r_multiple=round(r_mult, 3))
 
+    def _discover_cycle_symbols(self):
+        """Return one account-scoped, broker-verified symbol universe for this engine cycle.
+
+        The lock ensures concurrent strategy workers do not duplicate Exness
+        instrument-list and per-symbol contract-condition requests. Cache lifetime
+        is exactly one run_cycle; existing instrument metadata TTL remains in force
+        across cycles. Any discovery failure is shared and fails closed for all
+        strategies rather than allowing one worker to proceed with partial data.
+        """
+        with self._discovery_lock:
+            if self._cycle_symbols is not None:
+                return list(self._cycle_symbols)
+            if self._cycle_discovery_error is not None:
+                raise RuntimeError(self._cycle_discovery_error)
+            try:
+                instruments = _with_retry(
+                    self.client.get_instruments, sleep=self._sleep, stop=self._stop
+                )
+                symbols = discover_tradable_symbols(self.client, instruments)
+                self._cycle_symbols = tuple(symbols)
+                return list(self._cycle_symbols)
+            except Exception as exc:
+                self._cycle_discovery_error = _redact_diagnostic_text(
+                    f"{type(exc).__name__}: {exc}"
+                )
+                raise
+
     # ---------------- entry scan ----------------
     def _scan_and_enter(self, positions, equity, start, today, check, strategy=None):
         raw_settings = self.db.get_settings(self.user_id, self.account_label)
@@ -7675,8 +7707,7 @@ class AccountEngine:
             return
         status = self.state.setdefault("strategy_status", {}).setdefault(mode, {})
         status["scan_stage"] = "discovering_markets"
-        instruments = _with_retry(self.client.get_instruments, sleep=self._sleep, stop=self._stop)
-        symbols = discover_tradable_symbols(self.client, instruments)
+        symbols = self._discover_cycle_symbols()
         status["eligible_symbols"] = len(symbols)
         status["scan_stage"] = "checking_strategy_gate"
         held = {str(p.get("symbol", "")).upper() for p in positions if not p.get("pending_close")}
