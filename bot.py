@@ -9418,7 +9418,8 @@ async def multi_account_instruments(account_label: str, request: Request):
     user, label, _meta = _owned_account(request, account_label)
     try:
         runtime = _MULTI_RUNTIMES.get(user["id"], label)
-        items = runtime.client.get_instruments()
+        # Instrument discovery can be slow; never block the event loop used by charts.
+        items = await asyncio.to_thread(runtime.client.get_instruments)
         symbols = sorted({str(x.get("symbol", "")).strip().upper()
                           for x in (items or [])
                           if isinstance(x, dict) and x.get("symbol") and _sym_ok(str(x.get("symbol", "")).strip())})
