@@ -9786,6 +9786,10 @@ _PORTAL_CSS = r"""body{background:var(--bg)}
 .home-scan-row{display:grid;grid-template-columns:34px minmax(0,1fr) auto;align-items:center;gap:10px;padding:11px 4px;border-bottom:1px solid var(--line)}
 .home-scan-row:last-child{border-bottom:0}
 .home-scan-rank{color:var(--muted);font-size:12px;font-weight:700}
+.home-scan-identity{display:flex;align-items:center;gap:9px;min-width:0}
+.home-scan-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 25px;width:25px;height:25px}
+.home-scan-icon .pair-flags{font-size:12px}
+.home-scan-icon .asset-icon{width:24px;height:24px;flex-basis:24px}
 .home-scan-score{font-variant-numeric:tabular-nums;font-weight:700}
 .learning-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 .learning-card{min-width:0}
@@ -10787,7 +10791,7 @@ _PORTAL_JS = r"""(function () {
         root.innerHTML='';
         rows.slice(0,8).forEach(function(r,i){root.appendChild(h('div',{'class':'home-scan-row'},
           h('span',{'class':'home-scan-rank',text:String(i+1)}),
-          h('strong',{text:String(r.symbol||'—')}),
+          homeSymbolIdentity(r.symbol),
           h('span',{'class':'home-scan-score',text:fmt(r.net,2)})));});
       } else if(!root.querySelector('.home-scan-row')) {
         root.innerHTML='';root.appendChild(h('div',{'class':'empty',text:d.message||'No qualifying markets returned by the scanner.'}));
@@ -11132,6 +11136,15 @@ _PORTAL_JS = r"""(function () {
     S.swingWatchlist.sort();
     if (input) input.value = "";
     renderSwingWatchlist();
+  }
+
+  function homeSymbolIdentity(symbol) {
+    var identity = h("span", { "class": "home-scan-identity" });
+    var icon = h("span", { "class": "home-scan-icon" });
+    icon.innerHTML = marketSymbolIcon(String(symbol || ""));
+    identity.appendChild(icon);
+    identity.appendChild(h("strong", { text: String(symbol || "—") }));
+    return identity;
   }
 
   function showStrategyProfile(mode) {
