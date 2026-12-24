@@ -2226,8 +2226,8 @@ def account_risk_profile(mode=None):
     risk=num("risk_per_trade_pct",defaults["risk_per_trade_pct"],0.1,min(rmax,HARD_MAX_RISK_PER_TRADE*100.0))
     try:slots=int(item.get("max_positions",defaults["max_positions"]))
     except (TypeError,ValueError):slots=defaults["max_positions"]
-    combined=num("max_combined_open_risk_pct",HARD_MAX_COMBINED_OPEN_RISK*100.0,0.25,HARD_MAX_COMBINED_OPEN_RISK*100.0)
-    return {"risk_per_trade_pct":risk,"max_positions":max(1,min(slots,pmax,10)),"max_combined_open_risk_pct":combined}
+    daily_loss=num("daily_loss_limit_pct",5.0,0.1,20.0)
+    return {"risk_per_trade_pct":risk,"max_positions":max(1,min(slots,pmax,10)),"daily_loss_limit_pct":daily_loss}
 
 def save_account_risk_profile(mode,**updates):
     if mode not in ("DEMO","REAL"): raise ValueError("Verified DEMO or REAL account required.")
@@ -2336,13 +2336,8 @@ def configured_risk_per_trade():
     return max(0.001,min(risk,cap))
 
 def max_combined_open_risk():
-    try: configured=configured_risk_per_trade(); slots=max(1,int(BOT_STATE.get("max_trades",1)))
-    except (TypeError,ValueError): configured,slots=0.01,1
-    mode=BOT_STATE.get("account_mode")
-    profile=account_risk_profile(mode)
-    mode_ceiling=LIVE_MAX_COMBINED_OPEN_RISK if mode=="REAL" else HARD_MAX_COMBINED_OPEN_RISK
-    configured_cap=float(profile.get("max_combined_open_risk_pct",mode_ceiling*100.0))/100.0
-    return max(0.0025,min(mode_ceiling,HARD_MAX_COMBINED_OPEN_RISK,configured_cap))
+    # Legacy compatibility shim. No combined open-risk ceiling is enforced.
+    return float("inf")
 
 _kc = {"m": None, "d": {}}
 def _kdf(salt): return hashlib.scrypt(KEYS_PASSPHRASE.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
@@ -4762,16 +4757,8 @@ class Engine:
         loss_from_peak = max(0.0, (peak - eq) / peak) if peak > 0 else 0.0
         loss_from_start = max(0.0, (float(ds) - eq) / float(ds)) if float(ds) > 0 else 1.0
         loss = max(loss_from_peak, loss_from_start)
-        emergency_limit = HARD_DAILY_LOSS_LIMIT          # mandatory 5% daily loss limit
-        today_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        if BOT_STATE.get("daily_halt") == today_key:
-            return True                                   # sticky for the rest of the UTC day
-        if loss >= emergency_limit:
-            BOT_STATE["daily_halt"] = today_key
-            record_management_event(f"Daily loss limit halt: {loss*100:.2f}% / {emergency_limit*100:.2f}%", "error")
-            BOT_STATE["halt_reason"] = f"Daily loss limit reached ({loss*100:.2f}% / {emergency_limit*100:.2f}%); all engines stopped for the rest of the UTC day"
-            ENGINE.stop()
-            return True
+        # Each strategy enforces its own daily-loss threshold during risk approval.
+        # A shared account-equity drawdown must never stop unrelated strategies.
         return False
 
     def _all_strategies(self):
@@ -5095,13 +5082,10 @@ class Engine:
                 if strategy == "scalp_money" and any(p.get("signal_id")==sig.get("signal_id") for p in same_symbol):
                     print(f"[exec skip] {sym}: this Scalp Money candle signal has already been used")
                     return
-                # Account-wide concurrency ceiling across all strategy workers.
-                # No account-wide position-count ceiling; strategy slots are enforced independently.
-                existing_risk = sum(float(p.get("risk", 0.0) or 0.0) for p in strategy_positions)
-                strategy_risk_cap = min(HARD_MAX_COMBINED_OPEN_RISK, risk * max_open)
-                risk = max(0.0, min(risk, strategy_risk_cap - existing_risk))
+                # No combined-open-risk budget: each position uses its approved per-trade risk.
+                risk = RiskManager.clamp_risk_fraction(risk)
                 if not math.isfinite(risk) or risk < 0.001:
-                    print(f"[exec skip] {sym}: {strategy} open-risk budget exhausted")
+                    print(f"[exec skip] {sym}: configured per-trade risk is invalid")
                     return
                 exposure_cap = float(settings.get("currency_exposure_cap_pct", 0.35)) / 100.0
                 exposure_ok, exposure_reason = _currency_exposure_allowed(sym, sig["side"], risk, strategy_positions, exposure_cap)
@@ -5277,7 +5261,7 @@ class Engine:
                     if strategy == "scalp_money" and any(p.get("signal_id")==sig.get("signal_id") for p in same_symbol):
                         print(f"[exec skip] {sym}: duplicate Scalp Money candle signal")
                         return
-                    # Combined open risk is enforced per strategy inside RiskManager.approve_entry.
+                    # No combined-open-risk ceiling; strategy position count remains enforced.
                 with POS_LOCK:
                     try:
                         _owner_trades = load_trades()
@@ -7386,14 +7370,9 @@ class AccountEngine:
             start = float(daily.get("starting_equity") or equity)
             loss = RiskManager.daily_loss_fraction(start, equity) or 0.0
             self.state.update(equity=equity, day_start_equity=start, daily_loss_pct=round(loss * 100, 4),
-                              daily_halted=bool(daily.get("halted")))
-            if loss >= HARD_DAILY_LOSS_LIMIT - 1e-12 and not daily.get("halted"):
-                self.db.mark_daily_halt(self.user_id, today, f"daily loss {loss * 100:.2f}% reached the 5% limit", self.account_label)
-                daily["halted"] = True
-                self.state["daily_halted"] = True
-            if daily.get("halted"):
-                self._entries_blocked = "daily loss limit reached; no new entries until the next UTC day"
-                self.state["halt_reason"] = self._entries_blocked
+                              daily_halted=False, strategy_daily_loss_limits=True)
+            # No account-wide daily halt: each strategy is checked against its own saved
+            # daily_loss_limit_pct using that strategy's realised + floating P&L.
             positions = self.db.list_positions(self.user_id, self.account_label)
             try:
                 broker_positions = _with_retry(self.client.get_positions, sleep=self._sleep, stop=self._stop)
