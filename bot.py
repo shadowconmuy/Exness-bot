@@ -1340,7 +1340,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{ou
               <option value="C">C · Ultra-fast Scalper</option>
             </select>
           </div>
-          <div id="scalp-money-stage-detail" class="text-micro" style="margin-top:7px;">A · M5 entries with M15 trend context. No daily trade quota.</div>
+          <div id="scalp-money-stage-detail" class="text-micro" style="margin-top:7px;">A · M5 entries with M15 trend context. Position count adapts to market quality within your saved maximum.</div>
         </div>
         <div class="strategy-selection-note" id="strategy-selection-note">EACH STRATEGY HAS ITS OWN ENGINE</div>
         <div class="config-row"><span class="config-key">MAX POSITIONS</span>
@@ -1598,7 +1598,7 @@ function updateUI(){
   const riskCeiling=10;
   if(riskInput){riskInput.min='0.1';riskInput.max='10';if(document.activeElement!==riskInput)riskInput.value=configuredRiskPct.toFixed(2).replace(/0+$/,'').replace(/\.$/,'');}
   const riskCurrent=document.getElementById('risk-per-trade-current');
-  if(riskCurrent)riskCurrent.textContent=mode==='scalp_money'?'SCALP MONEY OWN RISK: '+effectiveRiskPct.toFixed(2)+'% PER ENTRY · AUTO POSITION COUNT':'TARGET RISK: '+effectiveRiskPct.toFixed(3).replace(/0+$/,'').replace(/\.$/,'')+'% PER TRADE · OPEN: '+openRiskPct.toFixed(3)+'% / '+combinedCapPct.toFixed(2)+'% COMBINED';
+  if(riskCurrent)riskCurrent.textContent=mode==='scalp_money'?'SCALP MONEY OWN RISK: '+effectiveRiskPct.toFixed(2)+'% PER ENTRY · MARKET-ADAPTIVE POSITIONS UP TO '+maxT:'TARGET RISK: '+effectiveRiskPct.toFixed(3).replace(/0+$/,'').replace(/\.$/,'')+'% PER TRADE · OPEN: '+openRiskPct.toFixed(3)+'% / '+combinedCapPct.toFixed(2)+'% COMBINED';
   const adaptiveInput=document.getElementById('adaptive-mode');
   if(adaptiveInput)adaptiveInput.checked=selectedRiskProfile.adaptive_mode!==false;
   const stopInput=document.getElementById('stop-loss-atr');
@@ -1711,7 +1711,7 @@ async function loadScalpMoneyStage(){
 }
 function updateScalpMoneyStageDetail(d){
   const el=document.getElementById("scalp-money-stage-detail");if(!el)return;
-  const cfg=(d&&d.config)||{};el.textContent=(d.stage||"A")+" · "+(cfg.name||"Balanced Fast Scalper")+" · "+(cfg.entry_tf||"M5")+" entries / "+(cfg.context_tf||"M15")+" context · no daily trade quota.";
+  const cfg=(d&&d.config)||{};el.textContent=(d.stage||"A")+" · "+(cfg.name||"Balanced Fast Scalper")+" · "+(cfg.entry_tf||"M5")+" entries / "+(cfg.context_tf||"M15")+" context · market-adaptive position count respects your saved maximum.";
 }
 async function saveScalpMoneyStage(stage){
   try{
@@ -7172,7 +7172,8 @@ def account_settings_for_strategy(raw, strategy):
         combined = float(base.get("max_combined_risk", HARD_MAX_COMBINED_OPEN_RISK))
     except (TypeError, ValueError, OverflowError):
         combined = HARD_MAX_COMBINED_OPEN_RISK
-    base["max_combined_risk"] = min(HARD_MAX_COMBINED_OPEN_RISK, max(combined, base["risk_per_trade"]))
+    planned = base["risk_per_trade"] * base["max_positions"]
+    base["max_combined_risk"] = min(HARD_MAX_COMBINED_OPEN_RISK, max(combined, planned))
     base["mode"] = name
     return base
 
@@ -9305,7 +9306,7 @@ async def multi_save_settings(account_label: str, r: MultiSettingsRequest, reque
         raise HTTPException(400, "Invalid execution guard settings")
     if not 0 <= cooldown <= 7200:
         raise HTTPException(400, "Symbol cooldown must be 0-7200 seconds")
-    combined_cap = max(combined_cap, risk)
+    combined_cap = max(combined_cap, min(max_combined, risk * count))
     if not 0 < combined_cap <= max_combined:
         raise HTTPException(400, f"Combined open risk must be at least configured per-trade risk and cannot exceed {max_combined*100:g}%")
     if not 0.05 <= exposure_cap <= 20 or not 1 <= spread_cap <= 100:
