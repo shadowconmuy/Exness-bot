@@ -8036,7 +8036,10 @@ class AccountEngine:
                 pass
         spread = spread_cost_metrics(bid, ask, atr_value, target_atr)
         if spread is None: return self._reject(sig, "spread cost could not be calculated")
-        if spread["spread_atr_pct"] > float(exec_settings["max_spread_atr_pct"]):
+        # Scalp and Scalp Money do not reject entries solely for a high spread.
+        # Keep spread measurement for diagnostics and Scalp Money's adaptive
+        # risk/position sizing. Day and Swing retain their configured spread cap.
+        if strategy not in ("scalp", "scalp_money") and spread["spread_atr_pct"] > float(exec_settings["max_spread_atr_pct"]):
             return self._reject(sig, f"spread {spread['spread_atr_pct']:.1f}% of ATR exceeds the {exec_settings['max_spread_atr_pct']:.1f}% limit")
         try:
             tf = "M5" if strategy in ("scalp", "scalp_money") else "H4"
