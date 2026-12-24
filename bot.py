@@ -1630,7 +1630,7 @@ async function toggleStrategy(strategy,enabled){
 function setMode(m){mode=m;const p=((S&&S.strategy_risk_profiles)||{})[mode]||{};if(p.max_positions)maxT=p.max_positions;updateUI();}
 async function saveCombinedOpenRisk(){
   const input=document.getElementById('combined-open-risk-input'),value=Number(input&&input.value);
-  if(!Number.isFinite(value)||value<0.25||value>20){toast('Combined open risk must be 0.25%–20%.','err');return;}
+  if(!Number.isFinite(value)||value<0.25||value>10){toast('Combined open risk must be 0.25%–10%.','err');return;}
   try{const r=await fetch('/api/risk/combined',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({max_combined_open_risk_pct:value})});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||('HTTP '+r.status));S={...(S||{}),...d};updateUI();toast('Account combined open-risk ceiling saved.','ok');}catch(e){toast('Could not save combined risk: '+e.message,'err');}
 }
 async function saveBasketRR(){
@@ -7167,7 +7167,7 @@ def account_settings_for_strategy(raw, strategy):
         risk = 0.005
     if not math.isfinite(risk) or risk <= 0:
         risk = 0.005
-    base["risk_per_trade"] = min(HARD_MAX_RISK_PER_TRADE, risk)
+    base["risk_per_trade"] = min(HARD_MAX_RISK_PER_TRADE, max(0.001, risk))
     try:
         combined = float(base.get("max_combined_risk", HARD_MAX_COMBINED_OPEN_RISK))
     except (TypeError, ValueError, OverflowError):
@@ -12102,7 +12102,7 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
   <!-- RISK -->
   <section class="sec" id="sec-risk">
     <div class="panel">
-      <div class="acct-head"><h2>Risk management</h2><p class="muted">Max open positions, combined open risk and daily loss are <strong>per strategy</strong>. Caps: 10% risk / trade, up to 10 positions per strategy, 10% combined open risk per strategy, 5% daily loss per strategy. No account-wide position ceiling.</p></div>
+      <div class="acct-head"><h2>Risk management</h2><p class="muted">Max open positions, combined open risk and daily loss are <strong>per strategy</strong>. Caps: up to 10% risk per trade, up to 10 positions per strategy, 10% combined open risk per strategy, 5% daily loss per strategy. No account-wide position ceiling.</p></div>
       <div class="grid3" id="risk-stats">
         <div class="stat"><div class="k">Risk per trade</div><div class="v" id="rk-per">—</div></div>
         <div class="stat"><div class="k">Combined risk cap</div><div class="v" id="rk-combined">—</div></div>
