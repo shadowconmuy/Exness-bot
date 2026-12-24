@@ -1464,6 +1464,26 @@ def list_order_intents(user_id, account_label, active_only=False, limit=100):
 _SESSIONS = ("asia", "london", "new_york", "rollover", "unknown")
 
 
+
+def migrate_user_learning_outcomes_to_shared(user_id, shared_label="__user_shared_learning__"):
+    """Idempotently copy this user's historical account-scoped learning outcomes into
+    the shared namespace. Source rows remain untouched; deterministic broker IDs prevent
+    duplicate imports on subsequent starts."""
+    uid, target = _scope(user_id, shared_label)
+    with transaction() as conn:
+        cur = conn.execute("""INSERT OR IGNORE INTO learning_outcomes(
+            user_id,account_label,strategy,symbol,side,session,setup_type,pnl,r_multiple,
+            reason,broker_trade_id,closed_at)
+            SELECT user_id, ?, strategy, symbol, side, session, setup_type, pnl, r_multiple,
+                   reason,
+                   'migrated:' || account_label || ':' ||
+                     COALESCE(broker_trade_id, CAST(id AS TEXT)),
+                   closed_at
+            FROM learning_outcomes
+            WHERE user_id=? AND account_label<>?""", (target, uid, target))
+        return max(0, int(cur.rowcount or 0))
+
+
 def record_learning_outcome(user_id, account_label, row):
     """Store one broker-realised closed trade for learning. Anything not verified as
     'broker_realized_net' is refused here, so estimates can never reach the learner."""
