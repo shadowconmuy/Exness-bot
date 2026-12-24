@@ -7892,6 +7892,8 @@ class AccountEngine:
         with self._order_lock:
             if self._stop.is_set():
                 return self._reject(sig, "engine is stopping")
+            if not self.state.get("strategy_running", {}).get(strategy, False):
+                return self._reject(sig, "strategy was paused or ended before order submission")
             # REAL authorization is checked at engine start and in the account-supervisor
             # cycle; it is deliberately not re-checked for every individual order.
             if self._platform_halted():
