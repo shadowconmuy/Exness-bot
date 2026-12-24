@@ -7901,6 +7901,21 @@ class AccountEngine:
         daily = self.db.get_daily_risk(self.user_id, today, self.account_label) or {}
         control = self.db.get_account_control(self.user_id, self.account_label)
         max_open = strategy_max_positions_for(settings, strategy)
+        if strategy == "scalp_money":
+            quality = _fin(sig.get("quality_score", sig.get("strength", 0.0)), 0.0) or 0.0
+            spread_quality = float(spread.get("spread_atr_pct", 100.0) or 100.0)
+            dynamic_slots = 1
+            if quality >= 35: dynamic_slots = 2
+            if quality >= 45 and spread_quality <= 12.5 and ratio <= 250: dynamic_slots = 3
+            if quality >= 52 and spread_quality <= 8.0 and 80 <= ratio <= 180: dynamic_slots = 4
+            if quality >= 58 and spread_quality <= 6.0 and 80 <= ratio <= 150: dynamic_slots = 5
+            if quality >= 64 and spread_quality <= 6.0 and 80 <= ratio <= 150: dynamic_slots = 6
+            if quality >= 68 and spread_quality <= 5.0 and 80 <= ratio <= 145: dynamic_slots = 7
+            if quality >= 72 and spread_quality <= 4.5 and 80 <= ratio <= 140: dynamic_slots = 8
+            if quality >= 76 and spread_quality <= 4.0 and 80 <= ratio <= 135: dynamic_slots = 9
+            if quality >= 80 and spread_quality <= 3.5 and 80 <= ratio <= 130: dynamic_slots = 10
+            if ratio > 300 or spread_quality > 20: dynamic_slots = max(1, dynamic_slots - 1)
+            max_open = min(max_open, dynamic_slots)
         today_trades = []
         try:
             for t in (self.db.list_trades(self.user_id, account_label=self.account_label) or []):
