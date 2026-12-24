@@ -5181,7 +5181,7 @@ class Engine:
             settings_check = account_check.get("settings") if isinstance(account_check.get("settings"), dict) else {}
             if settings_check.get("trade_mode") != "enabled" or settings_check.get("account_status") != "active":
                 ENGINE.stop()
-                raise RuntimeError("Verified Exness DEMO account is not active and trading-enabled; all engines stopped.")
+                raise RuntimeError("Verified Exness account is not active and trading-enabled; all engines stopped.")
             sl = entry - stop_distance if sig["side"]=="buy" else entry + stop_distance
             target_distance = target_atr * a
             tp = entry + target_distance if sig["side"]=="buy" else entry - target_distance
@@ -5881,7 +5881,7 @@ def status(u: str = Depends(current_user)):
             "effective_risk_pct": round(effective_risk_pct, 4),
             "available_open_risk_pct": round(available_open_risk_pct, 4),
             "max_combined_open_risk_pct": round(max_combined_open_risk() * 100.0, 4),
-            "stats": perf_stats(), "live_authorized": bool(_load(LIVE_AUTH_FILE, {}).get("authorized"))}
+            "stats": perf_stats(), "live_authorized": bool(live_authorization_valid())}
 
 def active_strategy_risks():
     enabled = BOT_STATE.get("enabled_strategies") or {}
@@ -6622,7 +6622,7 @@ def debug(u: str = Depends(current_user)):
                 "account_type": acct.get("account_type"), "is_demo": acct.get("is_demo"),
                 "account_mode": verified_mode,
                 "position_recovery": dict(POSITION_RECOVERY),
-                "real_trading_authorized": False,
+                "real_trading_authorized": bool(live_authorization_valid()),
                 "trade_mode": (acct.get("settings") or {}).get("trade_mode") if isinstance(acct.get("settings"), dict) else None,
                 "account_status": (acct.get("settings") or {}).get("account_status") if isinstance(acct.get("settings"), dict) else None,
                 "instruments_count": len(inst),
