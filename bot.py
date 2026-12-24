@@ -10367,6 +10367,7 @@ _PORTAL_JS = r"""(function () {
     data: null,
     settings: null,
     profileMode: "scalp",
+    swingWatchlist: [],
     polling: null,
     scannerInFlight: false,
     scannerAccount: '',
@@ -11091,6 +11092,48 @@ _PORTAL_JS = r"""(function () {
     return defaults;
   }
 
+  function renderSwingWatchlist() {
+    var root = $("sp-swing-watchlist");
+    if (!root) return;
+    root.innerHTML = "";
+    if (!S.swingWatchlist.length) {
+      root.appendChild(h("span", { "class": "muted", text: "No symbols added yet." }));
+      return;
+    }
+    S.swingWatchlist.forEach(function (symbol) {
+      var chip = h("span", { "class": "badge", text: symbol });
+      var remove = h("button", { "class": "btn sm ghost", type: "button", text: "×" });
+      remove.setAttribute("aria-label", "Remove " + symbol);
+      remove.addEventListener("click", function () {
+        S.swingWatchlist = S.swingWatchlist.filter(function (x) { return x !== symbol; });
+        renderSwingWatchlist();
+      });
+      chip.appendChild(remove);
+      root.appendChild(chip);
+    });
+  }
+
+  function addSwingWatchlistSymbol() {
+    var input = $("sp-swing-symbol");
+    var symbol = String(input && input.value || "").trim().toUpperCase();
+    if (!/^[A-Z0-9._-]{1,20}$/.test(symbol)) {
+      toast("Enter a valid broker symbol, such as EURUSD.", "warn");
+      return;
+    }
+    if (S.swingWatchlist.indexOf(symbol) >= 0) {
+      toast(symbol + " is already in the Swing watchlist.", "warn");
+      return;
+    }
+    if (S.swingWatchlist.length >= 30) {
+      toast("Swing watchlist is limited to 30 symbols.", "warn");
+      return;
+    }
+    S.swingWatchlist.push(symbol);
+    S.swingWatchlist.sort();
+    if (input) input.value = "";
+    renderSwingWatchlist();
+  }
+
   function showStrategyProfile(mode) {
     S.profileMode = mode;
     var p = profileDefaults(mode);
@@ -11102,6 +11145,11 @@ _PORTAL_JS = r"""(function () {
     $("sp-adaptive").checked = p.adaptive_learning !== false;
     $("sp-direction").checked = p.learning_direction_override !== false;
     $("sp-structure").checked = p.structure_confirmation === true;
+    var watchField = $("sp-swing-watchlist-field");
+    if (watchField) watchField.style.display = mode === "swing" ? "block" : "none";
+    S.swingWatchlist = Array.isArray(S.settings && S.settings.swing_watchlist) ?
+      S.settings.swing_watchlist.map(function (x) { return String(x).toUpperCase(); }) : [];
+    renderSwingWatchlist();
     document.querySelectorAll("[data-profile-mode]").forEach(function (btn) {
       var active = btn.getAttribute("data-profile-mode") === mode;
       btn.classList.toggle("ghost", !active);
@@ -11142,6 +11190,7 @@ _PORTAL_JS = r"""(function () {
     var caps = Object.assign({}, (S.settings && S.settings.strategy_max_positions) || {});
     caps[mode] = p.max_positions;
     var settings = Object.assign({}, S.settings || {}, { mode: mode, strategy_profiles: profiles,
+      swing_watchlist: S.swingWatchlist.slice(),
       strategy_max_positions: caps,
       risk_per_trade: p.risk_per_trade, max_positions: p.max_positions,
       symbol_cooldown_seconds: p.symbol_cooldown_seconds,
@@ -11332,6 +11381,10 @@ _PORTAL_JS = r"""(function () {
 
   document.querySelectorAll("[data-profile-mode]").forEach(function (btn) {
     btn.addEventListener("click", function () { showStrategyProfile(btn.getAttribute("data-profile-mode")); });
+  });
+  if ($("sp-swing-add")) $("sp-swing-add").addEventListener("click", addSwingWatchlistSymbol);
+  if ($("sp-swing-symbol")) $("sp-swing-symbol").addEventListener("keydown", function (e) {
+    if (e.key === "Enter") { e.preventDefault(); addSwingWatchlistSymbol(); }
   });
   $("form-strategy-profile").addEventListener("submit", function (e) { e.preventDefault(); saveStrategyProfile(); });
 
@@ -11993,6 +12046,15 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
           <div class="f"><label for="sp-risk">Risk per trade (%)</label><input id="sp-risk" type="number" min="0.1" max="10" step="0.1" value="1"></div>
           <div class="f"><label for="sp-positions">Maximum open positions</label><input id="sp-positions" type="number" min="1" max="10" step="1" value="2"></div>
           <div class="f"><label for="sp-cooldown">Symbol cooldown (seconds)</label><input id="sp-cooldown" type="number" min="0" max="7200" step="30" value="180"></div>
+          <div class="f" id="sp-swing-watchlist-field" style="grid-column:1/-1;display:none">
+            <label for="sp-swing-symbol">Swing watchlist · symbols Swing is allowed to trade</label>
+            <div class="row" style="gap:8px;align-items:center">
+              <input id="sp-swing-symbol" type="text" maxlength="20" placeholder="e.g. EURUSD or XAUUSD" autocomplete="off" style="flex:1;min-width:140px">
+              <button class="btn sm" id="sp-swing-add" type="button">Add symbol</button>
+            </div>
+            <div id="sp-swing-watchlist" class="row" style="gap:7px;flex-wrap:wrap;margin-top:9px"></div>
+            <p class="muted">Swing will only scan and open new trades on symbols listed here. Add at least one symbol to enable Swing entries.</p>
+          </div>
             <div class="f"><label for="sp-daily-loss">Daily loss limit (0.1–20%)</label><input id="sp-daily-loss" type="number" min="0.1" max="20" step="0.1" value="5"></div>
           <div class="f"><label for="sp-stop">Stop loss (ATR)</label><input id="sp-stop" type="number" min="0.5" max="8" step="0.1" value="2"></div>
           <div class="f"><label for="sp-target">Take profit (ATR)</label><input id="sp-target" type="number" min="0.5" max="12" step="0.1" value="3"></div>
