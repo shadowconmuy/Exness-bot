@@ -2364,9 +2364,19 @@ def load_keys():
     _kc.update(m=m, d=d); return d
 
 def live_authorization_valid():
-    """The single-owner legacy dashboard stays DEMO-only. REAL accounts are handled only by the
-    per-account engine, which requires explicit per-account authorization."""
-    return False
+    """Validate the owner's explicit REAL authorization against the currently connected account."""
+    try:
+        keys = load_keys()
+        auth = _load(LIVE_AUTH_FILE, {})
+        return bool(
+            BOT_STATE.get("account_mode") == "REAL"
+            and keys.get("account_id")
+            and auth.get("authorized") is True
+            and str(auth.get("account_id") or "") == str(keys.get("account_id"))
+            and auth.get("confirmed_at")
+        )
+    except Exception:
+        return False
 
 def keys_status():
     k = load_keys(); a = k.get("account_id", "")
@@ -4904,8 +4914,11 @@ class Engine:
             ev = getattr(threading.current_thread(), "ev", None)
             if ev is not None and ev.is_set(): return              # engine was stopped mid-cycle
             account_mode = BOT_STATE.get("account_mode")
-            if account_mode != "DEMO":
-                print("[exec skip] DEMO account required; REAL trading is disabled in this build")
+            if account_mode not in ("DEMO", "REAL"):
+                print("[exec skip] verified DEMO or REAL account required")
+                return
+            if account_mode == "REAL" and (not _live_execution_permitted() or not live_authorization_valid()):
+                print("[exec skip] REAL trading requires platform permission and explicit authorization for this account")
                 return
             sym = sig["symbol"]; a = sig.get("atr", 0)
             # Use a fresh broker equity snapshot for every order, never a cached value.
@@ -5159,12 +5172,12 @@ class Engine:
             if not isinstance(verified_demo, bool):
                 raise RuntimeError("Exness account mode could not be verified; order blocked.")
             actual_mode = "DEMO" if verified_demo else "REAL"
-            if actual_mode != "DEMO":
-                ENGINE.stop()
-                raise RuntimeError("REAL account detected; this build is DEMO-only and all engines were stopped.")
             if actual_mode != BOT_STATE.get("account_mode"):
                 ENGINE.stop()
-                raise RuntimeError("Exness account mode changed while the engine was running; all engines stopped.")
+                raise RuntimeError("Exness account mode changed while the engine was running; all engines were stopped.")
+            if actual_mode == "REAL" and (not _live_execution_permitted() or not live_authorization_valid()):
+                ENGINE.stop()
+                raise RuntimeError("REAL authorization or platform permission is no longer valid; all engines were stopped.")
             settings_check = account_check.get("settings") if isinstance(account_check.get("settings"), dict) else {}
             if settings_check.get("trade_mode") != "enabled" or settings_check.get("account_status") != "active":
                 ENGINE.stop()
@@ -5892,8 +5905,8 @@ def get_strategy_risk(strategy: str, u: str = Depends(current_user)):
 
 @app.post("/api/strategy-risk/{strategy}")
 def set_strategy_risk(strategy: str, r: StrategyRiskReq, u: str = Depends(current_user)):
-    if BOT_STATE.get("account_mode") != "DEMO":
-        raise HTTPException(403, "Connect and verify an Exness DEMO account before changing strategy risk settings.")
+    if BOT_STATE.get("account_mode") not in ("DEMO", "REAL"):
+        raise HTTPException(403, "Connect and verify an Exness DEMO or REAL account before changing strategy risk settings.")
     if strategy not in STRATEGY_RISK_DEFAULTS:
         raise HTTPException(404, "Unknown strategy.")
     if all(getattr(r, key) is None for key in ("risk_per_trade_pct", "max_positions", "basket_tp_rr", "adaptive_mode", "stop_loss_atr", "take_profit_atr", "cooldown_seconds")):
@@ -5940,12 +5953,13 @@ class CombinedOpenRiskReq(BaseModel):
 
 @app.post("/api/risk/combined")
 def set_combined_open_risk(r: CombinedOpenRiskReq, u: str = Depends(current_user)):
-    if BOT_STATE.get("account_mode") != "DEMO":
-        raise HTTPException(403, "Connect and verify an Exness DEMO account before changing combined risk.")
+    mode = BOT_STATE.get("account_mode")
+    if mode not in ("DEMO", "REAL"):
+        raise HTTPException(403, "Connect and verify an Exness DEMO or REAL account before changing combined risk.")
     value=float(r.max_combined_open_risk_pct)
     if not math.isfinite(value) or not 0.25 <= value <= HARD_MAX_COMBINED_OPEN_RISK * 100.0:
         raise HTTPException(400, "Combined open risk must be between 0.25% and 5% (mandatory ceiling).")
-    profile=save_account_risk_profile("DEMO", max_combined_open_risk_pct=round(value,2))
+    profile=save_account_risk_profile(mode, max_combined_open_risk_pct=round(value,2))
     with POS_LOCK:
         open_risk=sum(max(0.0,float(p.get("risk",0.0) or 0.0)) for p in BOT_STATE["positions"] if str(p.get("strategy")) != "scalp_money")*100.0
     return {"ok":True,"max_combined_open_risk_pct":profile["max_combined_open_risk_pct"],"open_risk_pct":round(open_risk,4),"available_open_risk_pct":round(max(0.0,value-open_risk),4),"applies":"new entries; existing positions retain their original stops"}
@@ -5971,7 +5985,7 @@ def get_learning_status(u: str = Depends(current_user)):
 @app.post("/api/risk/per-trade")
 def set_per_trade_risk(r: PerTradeRiskReq, u: str = Depends(current_user)):
     mode=BOT_STATE.get("account_mode")
-    if mode != "DEMO":raise HTTPException(403,"Connect and verify an Exness DEMO account before changing trading risk.")
+    if mode not in ("DEMO", "REAL"):raise HTTPException(403,"Connect and verify an Exness DEMO or REAL account before changing trading risk.")
     ceiling=LIVE_MAX_RISK_PER_TRADE*100.0 if mode=="REAL" else DEMO_RISK_MAX_PCT
     value=float(r.risk_pct)
     minimum=0.25
@@ -6037,7 +6051,7 @@ async def set_strategies(r: StrategyToggleReq, u: str = Depends(current_user)):
         raise HTTPException(400, "Provide a strategy toggle, enabled_strategies object, or max_trades.")
     if r.max_trades is not None:
         mode=BOT_STATE.get("account_mode")
-        if mode != "DEMO":raise HTTPException(403,"Connect and verify an Exness DEMO account before changing position limits.")
+        if mode not in ("DEMO", "REAL"):raise HTTPException(403,"Connect and verify an Exness DEMO or REAL account before changing position limits.")
         cap=LIVE_MAX_POSITIONS if mode=="REAL" else DEMO_MAX_POSITIONS
         slots=max(1,min(int(r.max_trades),cap))
         save_account_risk_profile(mode,max_positions=slots)
@@ -6081,16 +6095,15 @@ def verify_engine_start():
         demo_flag = acct.get("is_demo")
         if not isinstance(demo_flag, bool):
             raise HTTPException(403, "Exness account mode could not be verified; engines remain stopped.")
-        if demo_flag is not True:
-            BOT_STATE["account_mode"] = "REAL"
-            BOT_STATE["live_authorized"] = False
-            raise HTTPException(403, "This ExnessBot build is DEMO-only. Connect a DEMO account; REAL trading is disabled.")
+        mode = "DEMO" if demo_flag else "REAL"
         settings = acct.get("settings") if isinstance(acct.get("settings"), dict) else {}
         if settings.get("trade_mode") != "enabled" or settings.get("account_status") != "active":
-            raise HTTPException(403, "Exness account is not active for opening trades.")
-        BOT_STATE["account_mode"] = "DEMO"
-        apply_account_risk_profile("DEMO")
-        BOT_STATE["live_authorized"] = False
+            raise HTTPException(403, "Exness account is not active and trading-enabled.")
+        BOT_STATE["account_mode"] = mode
+        apply_account_risk_profile(mode)
+        if mode == "REAL" and (not _live_execution_permitted() or not live_authorization_valid()):
+            raise HTTPException(403, "REAL trading is not enabled for this account. Use AUTHORIZE LIVE ACCOUNT first and ensure the owner platform switch permits REAL trading.")
+        BOT_STATE["live_authorized"] = bool(mode == "REAL" and live_authorization_valid())
     except HTTPException:
         raise
     except Exception as e:
@@ -6349,8 +6362,6 @@ async def ksave(r: KeysReq, u: str = Depends(current_user)):
         account = candidate.get_account()
         if not isinstance(account.get("is_demo"), bool):
             raise HTTPException(403, "Exness account type could not be verified; account connection rejected.")
-        if account.get("is_demo") is not True:
-            raise HTTPException(403, "This owner dashboard engine is DEMO-only. Connect REAL accounts on the Accounts page (/app), where you authorize REAL trading per account.")
         settings = account.get("settings") if isinstance(account.get("settings"), dict) else {}
         if settings.get("trade_mode") != "enabled" or settings.get("account_status") != "active":
             raise HTTPException(403, "Exness account must be active and trading-enabled.")
@@ -6374,7 +6385,40 @@ class LiveAuthorizationReq(BaseModel):
 
 @app.post("/api/live/authorize")
 def authorize_live(r: LiveAuthorizationReq, u: str = Depends(current_user)):
-    raise HTTPException(403, "The owner dashboard engine is DEMO-only. Authorize REAL trading per account on the Accounts page (/app).")
+    if r.confirmed is not True:
+        raise HTTPException(400, "Explicit REAL trading confirmation is required.")
+    if BOT_STATE.get("running"):
+        raise HTTPException(409, "Stop the owner engine before changing live authorization.")
+    if not _live_execution_permitted():
+        raise HTTPException(403, "REAL trading is blocked by the platform owner or server setting.")
+    try:
+        keys = load_keys()
+        if not keys.get("account_id"):
+            raise HTTPException(400, "Connect an Exness account first.")
+        account = get_client().get_account()
+        if not isinstance(account.get("is_demo"), bool) or account.get("is_demo") is not False:
+            raise HTTPException(403, "The connected broker account is not verified as REAL.")
+        settings = account.get("settings") if isinstance(account.get("settings"), dict) else {}
+        if settings.get("trade_mode") != "enabled" or settings.get("account_status") != "active":
+            raise HTTPException(403, "The REAL account must be active and trading-enabled.")
+        _save(LIVE_AUTH_FILE, {"authorized": True, "account_id": str(keys["account_id"]),
+                               "confirmed_at": datetime.now(timezone.utc).isoformat()})
+        BOT_STATE["account_mode"] = "REAL"
+        BOT_STATE["live_authorized"] = True
+        apply_account_risk_profile("REAL")
+        return {"ok": True, "account_mode": "REAL", "live_authorized": True}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(502, "Could not verify REAL account: " + _safe_err(exc))
+
+@app.post("/api/live/disable")
+def disable_live(u: str = Depends(current_user)):
+    if BOT_STATE.get("running"):
+        ENGINE.stop()
+    _save(LIVE_AUTH_FILE, {})
+    BOT_STATE["live_authorized"] = False
+    return {"ok": True, "live_authorized": False}
 
 @app.get("/api/whitelist")
 async def wl_get(u: str = Depends(current_user)): return {"whitelist": load_whitelist()}
