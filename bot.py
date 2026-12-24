@@ -9289,6 +9289,12 @@ async def multi_save_settings(account_label: str, r: MultiSettingsRequest, reque
                    for symbol in whitelist)):
         raise HTTPException(400, "Whitelist must contain up to 30 valid instrument symbols")
     settings["whitelist"] = [symbol.upper() for symbol in whitelist]
+    swing_watchlist = settings.get("swing_watchlist", previous.get("swing_watchlist", []))
+    if (not isinstance(swing_watchlist, list) or len(swing_watchlist) > 30
+            or any(not isinstance(symbol, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,20}", symbol.strip())
+                   for symbol in swing_watchlist)):
+        raise HTTPException(400, "Swing watchlist must contain up to 30 valid instrument symbols")
+    settings["swing_watchlist"] = list(dict.fromkeys(symbol.strip().upper() for symbol in swing_watchlist))
     for flag in ("learning_direction_override", "adaptive_learning", "structure_confirmation"):
         if flag in settings and not isinstance(settings[flag], bool):
             raise HTTPException(400, f"{flag} must be true or false")
