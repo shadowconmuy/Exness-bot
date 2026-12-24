@@ -6959,7 +6959,7 @@ class BrokerVerification:
     account: dict = field(default_factory=dict)
 
 def verify_broker_account(client, saved_meta, *, for_execution=True):
-    """Fresh broker check used before authorizing, starting and every order. Fails closed.
+    """Fresh broker check used before authorizing, starting and each account-supervisor cycle.
 
     The saved mode is never trusted on its own: the broker must state is_demo, the statement must
     match the saved mode, the account must be active and trading-enabled, and a REAL account also
@@ -7184,7 +7184,13 @@ class AccountEngine:
             self.state.setdefault("strategy_status", {}).setdefault(name, {})["running"] = False
             if any(bool(active.get(key)) for key in STRATEGY_TIMEFRAME_SECONDS):
                 return True
-            self._stop.set()
+        # Ending the final strategy must not abandon its open positions. Keep the
+        # account supervisor alive as a position-only manager until they are closed.
+        open_positions = [p for p in self.db.list_positions(self.user_id, self.account_label)
+                          if not p.get("pending_close")]
+        if open_positions:
+            return True
+        self._stop.set()
         thread = self._thread
         if thread and thread is not threading.current_thread() and thread.is_alive():
             thread.join(timeout=max(0.0, float(timeout)))
@@ -7330,11 +7336,17 @@ class AccountEngine:
                 return
             self.state["halt_reason"] = ""
             active = self.state.get("strategy_running") or {}
-            # One account supervisor owns reconciliation, position management and the shared
-            # order lock. Each strategy has its own settings profile and learning gate.
-            for strategy_name in ("scalp", "day", "swing", "scalp_money"):
-                if not active.get(strategy_name) or self._stop.is_set():
-                    continue
+            active_names = [name for name in STRATEGY_TIMEFRAME_SECONDS if active.get(name)]
+            if not active_names:
+                # Ended strategies' positions continue to be reconciled and managed.
+                if not [p for p in positions if not p.get("pending_close")]:
+                    self._stop.set()
+                return
+            # Reconciliation and position management remain account-scoped and singular.
+            # Entry scans execute concurrently; final order/risk submission is serialized.
+            def run_strategy(strategy_name):
+                if self._stop.is_set() or not self.state.get("strategy_running", {}).get(strategy_name):
+                    return
                 status = self.state.setdefault("strategy_status", {}).setdefault(strategy_name, {})
                 status.update(running=True, last_scan_at=int(self._clock()), last_error="")
                 try:
@@ -7342,8 +7354,17 @@ class AccountEngine:
                 except Exception as exc:
                     status["last_error"] = _redact_diagnostic_text(f"{type(exc).__name__}: {exc}")
                     self.state["last_error"] = status["last_error"]
-                positions = self.db.list_positions(self.user_id, self.account_label)
-                self.state["positions"] = positions
+            with ThreadPoolExecutor(max_workers=min(4, len(active_names)),
+                                    thread_name_prefix=f"strategy-{self.user_id}-{self.account_label}") as pool:
+                futures = {pool.submit(run_strategy, name): name for name in active_names}
+                for future in as_completed(futures):
+                    try:
+                        future.result()
+                    except Exception as exc:
+                        name = futures[future]
+                        self.state.setdefault("strategy_status", {}).setdefault(name, {})["last_error"] = _redact_diagnostic_text(exc)
+            positions = self.db.list_positions(self.user_id, self.account_label)
+            self.state["positions"] = positions
 
     def _read_equity(self, account):
         snap = _with_retry(self.client.get_trading_snapshot, sleep=self._sleep, stop=self._stop)
@@ -7601,6 +7622,8 @@ class AccountEngine:
         strategy_settings["mode"] = mode
         settings = normalize_account_settings(strategy_settings)
         mode = settings["mode"]
+        if not self.state.get("strategy_running", {}).get(mode, False):
+            return
         instruments = _with_retry(self.client.get_instruments, sleep=self._sleep, stop=self._stop)
         symbols = discover_tradable_symbols(self.client, instruments)
         held = {str(p.get("symbol", "")).upper() for p in positions if not p.get("pending_close")}
@@ -7652,7 +7675,7 @@ class AccountEngine:
             wl = [x for x in settings["whitelist"] if x in symbols]
             signals = [x for x in (safely(day_sigs, self.client, wl) or []) if x["symbol"] not in held]
         for sig in signals:
-            if self._stop.is_set():
+            if self._stop.is_set() or not self.state.get("strategy_running", {}).get(mode, False):
                 break
             positions = self.db.list_positions(self.user_id, self.account_label)
             strategy_open = [p for p in positions if not p.get("pending_close")
@@ -7834,7 +7857,7 @@ class AccountEngine:
             return self._reject(sig, "sized stop-loss exposure exceeds the approved risk")   # defence in depth
         per_unit = float(lots) * float(sizing["loss_per_lot"]) / stop_distance
         return self._submit(sig, settings, symbol, strategy, side, lots, entry, sl, tp, atr_value, stop_distance,
-                            risk, actual_risk_usd, per_unit, equity, start, today, spec, conditions)
+                            risk, actual_risk_usd, per_unit, equity, start, today, strat_loss, spec, conditions)
 
     def _frequency_guard(self, strategy, symbol, settings):
         now = datetime.now(timezone.utc)
@@ -7865,17 +7888,13 @@ class AccountEngine:
         return ""
 
     def _submit(self, sig, settings, symbol, strategy, side, lots, entry, sl, tp, atr_value, stop_distance,
-                risk, risk_usd, per_unit, equity, start, today, spec, conditions):
+                risk, risk_usd, per_unit, equity, start, today, strat_loss, spec, conditions):
         key = self._intent_key(sig)
         with self._order_lock:
             if self._stop.is_set():
                 return self._reject(sig, "engine is stopping")
-            # Re-verify the broker account, authorization and emergency flag immediately before sending.
-            meta = self.db.get_broker_account_meta(self.user_id, self.account_label)
-            check = verify_broker_account(self.client, meta)
-            if not check.ok:
-                self._halt("Account mode or authorization changed before order placement: " + check.reason)
-                return self._reject(sig, "preflight failed: " + check.reason)
+            # REAL authorization is checked at engine start and in the account-supervisor
+            # cycle; it is deliberately not re-checked for every individual order.
             if self._platform_halted():
                 return self._reject(sig, "trading is halted platform-wide by the owner")
             if self.db.get_account_control(self.user_id, self.account_label)["emergency_stopped"]:
