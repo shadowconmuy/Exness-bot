@@ -7145,6 +7145,7 @@ class AccountEngine:
         self._cycle_lock = threading.Lock()
         self._order_lock = threading.Lock()       # serializes the final risk check + broker submission
         self._scan_symbol = None; self._scan_day = None; self._scan_offset = 0
+        self._scalp_scan_offset = 0
         self._entries_blocked = ""                 # reason entries are blocked this cycle ('' = open)
         self._gate_state = {}                      # last learning-gate verdict per strategy (log on change)
         self.learning = LearningScope(self.user_id, self.account_label)
@@ -7671,13 +7672,39 @@ class AccountEngine:
                 self.state["last_error"] = _redact_diagnostic_text(f"{type(exc).__name__}: {exc}")
             return None
         if mode == "scalp":
-            if self._scan_day != today or not self._scan_symbol:
-                ranked = safely(rank_tradable, self.client, instruments, 10) or []
-                self._scan_symbol = ranked[0]["symbol"] if ranked else None
-                self._scan_day = today
-            if self._scan_symbol and self._scan_symbol not in held:
-                sig = safely(scalp_sig, self.client, self._scan_symbol)
-                if sig: signals.append(sig)
+            # Scalp evaluates the broker-verified tradable universe directly. Ranking is
+            # deliberately not an entry prerequisite: every eligible symbol gets its turn,
+            # and any symbol producing a valid signal can be considered for entry.
+            universe = [symbol for symbol in symbols if symbol not in held]
+            if universe:
+                try:
+                    batch_size = max(1, min(50, int(os.getenv("SCALP_SCAN_BATCH_SIZE", "30"))))
+                except (TypeError, ValueError):
+                    batch_size = 30
+                offset = self._scalp_scan_offset % len(universe)
+                batch = (universe[offset:] + universe[:offset])[:batch_size]
+                self._scalp_scan_offset = (offset + len(batch)) % len(universe)
+
+                def _scalp_signal_for(symbol):
+                    return safely(scalp_sig, self.client, symbol)
+
+                # Bounded concurrency keeps broker/API pressure controlled while allowing
+                # the scan to cover the full universe over successive engine cycles.
+                with ThreadPoolExecutor(max_workers=min(6, len(batch)),
+                                        thread_name_prefix="scalp-signal") as pool:
+                    futures = {pool.submit(_scalp_signal_for, symbol): symbol for symbol in batch}
+                    for future in as_completed(futures):
+                        if self._stop.is_set():
+                            break
+                        sig = future.result()
+                        if sig and str(sig.get("symbol", "")).upper() not in held:
+                            signals.append(sig)
+                signals.sort(key=lambda item: float(item.get("quality_score", 0) or 0), reverse=True)
+                print(f"[scalp engine] scanned={len(batch)}/{len(universe)} "
+                      f"offset={offset} signals={len(signals)} "
+                      f"symbols={[item.get('symbol') for item in signals]}")
+            else:
+                print("[scalp engine] no eligible unheld symbols to scan")
         elif mode == "scalp_money":
             stage = str(settings.get("scalp_money_stage", "A")).upper()
             if stage not in SCALP_MONEY_STAGES:
