@@ -9371,6 +9371,10 @@ _MULTI_SCANNER_CACHE = {}
 _MULTI_SCANNER_OFFSETS = {}
 _MULTI_SCANNER_CACHE_LOCK = threading.Lock()
 
+def _rank_multi_account_markets(client, offset):
+    instruments = client.get_instruments()
+    return rank_tradable(client, instruments, scan=20, offset=offset, return_meta=True)
+
 @app.get("/api/accounts/{account_label}/scanner")
 async def multi_scanner(account_label: str, request: Request):
     """Fast, account-isolated scanner using bounded parallel market-data requests."""
@@ -9387,8 +9391,8 @@ async def multi_scanner(account_label: str, request: Request):
     try:
         runtime = _MULTI_RUNTIMES.get(user["id"], label)
         c = runtime.client
-        instruments = c.get_instruments()
-        ranked, scan_meta = rank_tradable(c, instruments, scan=20, offset=offset, return_meta=True)
+        # Synchronous broker calls run in a worker, not on FastAPI's event loop.
+        ranked, scan_meta = await asyncio.to_thread(_rank_multi_account_markets, c, offset)
         eligible = int(scan_meta.get("eligible") or 0)
         checked = int(scan_meta.get("checked") or 0)
         out = [{"symbol": r["symbol"], "net": round(r["net"], 2)} for r in ranked]
@@ -9452,7 +9456,8 @@ async def multi_candles(account_label: str, sym: str, request: Request, timefram
             return result
     try:
         runtime = _MULTI_RUNTIMES.get(user["id"], label)
-        raw = runtime.client.get_candles(symbol, tf, n + 2, closed_only=True)
+        # Synchronous broker candle retrieval must not block the ASGI event loop.
+        raw = await asyncio.to_thread(runtime.client.get_candles, symbol, tf, n + 2, closed_only=True)
         candles = []
         for item in raw or []:
             try:
@@ -10322,6 +10327,10 @@ _PORTAL_JS = r"""(function () {
     settings: null,
     profileMode: "scalp",
     polling: null,
+    scannerInFlight: false,
+    scannerAccount: '',
+    chartInFlight: false,
+    chartRequest: 0,
     section: load('exb_section') || 'overview'
   };
 
@@ -10360,7 +10369,11 @@ _PORTAL_JS = r"""(function () {
       btn.classList.toggle('active', btn.getAttribute('data-more-sec') === name);
     });
     if (name !== 'accounts' && selectedLabel()) refreshAccountData();
-    if (name === 'charts' && selectedLabel()) loadChartSymbols().then(loadChart);
+    if (name === 'charts' && selectedLabel()) {
+      if (!$('ch-sym').value) $('ch-sym').value = 'EURUSD';
+      loadChart();
+      loadChartSymbols().then(function () { loadChart(); });
+    }
     if (name === 'backtest' && selectedLabel()) loadBacktestSymbols();
     if (name === 'overview' && selectedLabel()) renderUserScanner();
   }
@@ -10506,32 +10519,17 @@ _PORTAL_JS = r"""(function () {
     var label = selectedLabel();
     if (!label) { clearAccountUI(); return; }
     renderNavAccountHint();
-    try {
-      var snap = await call('/api/accounts/' + encodeURIComponent(label) + '/snapshot');
-      S.snap = snap;
-      applySnapshot(snap);
-    } catch (e) {
-      banner(e.message, 'err');
-    }
-    try {
-      var data = await call('/api/accounts/' + encodeURIComponent(label) + '/data');
-      S.data = data;
-      applyAccountData(data);
-    } catch (e) { /* optional richer payload */ }
-    try {
-      var perf = await call('/api/accounts/' + encodeURIComponent(label) + '/performance');
-      applyPerformance(perf);
-    } catch (e) { /* unavailable */ }
-    try {
-      var learn = await call('/api/accounts/' + encodeURIComponent(label) + '/learning');
-      applyLearning(learn);
-      renderLearningCentre(learn);
-    } catch (e) { /* unavailable */ }
-    if (S.section === 'overview') await renderUserScanner();
-    try {
-      var st = await call('/api/accounts/' + encodeURIComponent(label) + '/status');
-      applyStatus(st);
-    } catch (e) { /* unavailable */ }
+    // Start market-data refresh independently from account statistics and learning.
+    if (S.section === 'overview') renderUserScanner();
+    var base = '/api/accounts/' + encodeURIComponent(label);
+    var jobs = [
+      call(base + '/snapshot').then(function (snap) { if (selectedLabel() === label) { S.snap = snap; applySnapshot(snap); } }).catch(function (e) { if (selectedLabel() === label) banner(e.message, 'err'); }),
+      call(base + '/data').then(function (data) { if (selectedLabel() === label) { S.data = data; applyAccountData(data); } }).catch(function () {}),
+      call(base + '/performance').then(function (perf) { if (selectedLabel() === label) applyPerformance(perf); }).catch(function () {}),
+      call(base + '/learning').then(function (learn) { if (selectedLabel() === label) { applyLearning(learn); renderLearningCentre(learn); } }).catch(function () {}),
+      call(base + '/status').then(function (st) { if (selectedLabel() === label) applyStatus(st); }).catch(function () {})
+    ];
+    await Promise.allSettled(jobs);
   }
 
   function applySnapshot(snap) {
@@ -10692,26 +10690,29 @@ _PORTAL_JS = r"""(function () {
   async function renderUserScanner() {
     var root=$('home-scan-list'), meta=$('home-scan-meta'), label=selectedLabel();
     if(!root)return;
-    if(!label){root.innerHTML='<div class="empty">Select an account to load scanner results.</div>';return;}
-    root.innerHTML='<div class="empty">Scanning this account…</div>';
+    if(!label){root.innerHTML='<div class="empty">Select an account to load scanner results.</div>';if(meta)meta.textContent='';S.scannerAccount='';return;}
+    if(S.scannerInFlight && S.scannerAccount===label)return;
+    if(S.scannerAccount!==label){root.innerHTML='<div class="empty">Loading scanner results for '+escapeHtml(label)+'…</div>';S.scannerAccount=label;}
+    S.scannerInFlight=true;
+    if(meta)meta.textContent='Refreshing market scan…';
     try {
       var d=await call('/api/accounts/'+encodeURIComponent(label)+'/scanner');
+      if(selectedLabel()!==label)return;
       var rows=Array.isArray(d.ranking)?d.ranking:[];
-      root.innerHTML='';
-      if(!rows.length){root.appendChild(h('div',{'class':'empty',text:'No qualifying markets returned by the scanner.'}));}
-      rows.slice(0,8).forEach(function(r,i){
-        var row=h('div',{'class':'home-scan-row'},
+      if(rows.length){
+        root.innerHTML='';
+        rows.slice(0,8).forEach(function(r,i){root.appendChild(h('div',{'class':'home-scan-row'},
           h('span',{'class':'home-scan-rank',text:String(i+1)}),
           h('strong',{text:String(r.symbol||'—')}),
-          h('span',{'class':'home-scan-score',text:fmt(r.net,2)})
-        );
-        root.appendChild(row);
-      });
-      if(meta)meta.textContent='Checked '+(d.scanned_batch==null?'—':d.scanned_batch)+' instruments · '+(d.cached?'cached':'updated now');
+          h('span',{'class':'home-scan-score',text:fmt(r.net,2)})));});
+      } else if(!root.querySelector('.home-scan-row')) {
+        root.innerHTML='';root.appendChild(h('div',{'class':'empty',text:d.message||'No qualifying markets returned by the scanner.'}));
+      }
+      if(meta)meta.textContent='Checked '+(d.scanned_batch==null?'—':d.scanned_batch)+' instruments · '+(d.cached?'cached':'updated now')+(d.refreshing?' · refresh in progress':'');
     } catch(e) {
-      root.innerHTML='';root.appendChild(h('div',{'class':'empty',text:'Scanner unavailable: '+e.message}));
-      if(meta)meta.textContent='';
-    }
+      if(selectedLabel()===label&&!root.querySelector('.home-scan-row')){root.innerHTML='';root.appendChild(h('div',{'class':'empty',text:'Scanner unavailable: '+e.message}));}
+      if(meta)meta.textContent='Last available results retained';
+    } finally {S.scannerInFlight=false;}
   }
 
   function applyStatus(st) {
@@ -11458,42 +11459,40 @@ _PORTAL_JS = r"""(function () {
   }
 
   async function loadChartSymbols() {
-    var label = selectedLabel(), sel = $('ch-sym');
-    if (!sel) return;
-    if (!label) { sel.innerHTML = '<option value="">Select an account first</option>'; return; }
-    sel.disabled = true;
-    sel.innerHTML = '<option value="">Loading available symbols…</option>';
-    try {
-      var data = await call('/api/accounts/' + encodeURIComponent(label) + '/instruments');
-      var symbols = Array.isArray(data.symbols) ? data.symbols : [];
-      var previous = sel.getAttribute('data-selected-symbol') || sel.value || 'EURUSD';
-      sel.innerHTML = '';
-      if (!symbols.length) {
-        sel.appendChild(h('option', { value: '', text: data.error ? 'Could not load symbols' : 'No symbols available' }));
-        if (data.error) noData('Could not load available symbols: ' + data.error);
-        return;
-      }
-      symbols.forEach(function (symbol) { sel.appendChild(h('option', { value: symbol, text: symbol })); });
-      sel.value = symbols.indexOf(previous) >= 0 ? previous : (symbols.indexOf('EURUSD') >= 0 ? 'EURUSD' : symbols[0]);
-      sel.setAttribute('data-selected-symbol', sel.value);
-    } catch (e) {
-      sel.innerHTML = '<option value="">Could not load symbols</option>';
-      noData('Could not load available symbols: ' + e.message);
-    } finally { sel.disabled = false; }
+    var label=selectedLabel(),sel=$('ch-sym');
+    if(!sel)return;
+    if(!label){sel.innerHTML='<option value="">Select an account first</option>';return;}
+    var previous=sel.getAttribute('data-selected-symbol')||sel.value||'EURUSD';
+    sel.disabled=true;
+    try{
+      var data=await call('/api/accounts/'+encodeURIComponent(label)+'/instruments');
+      if(selectedLabel()!==label)return;
+      var symbols=Array.isArray(data.symbols)?data.symbols:[];
+      if(!symbols.length)return;
+      if(symbols.indexOf(previous)<0)previous=symbols.indexOf('EURUSD')>=0?'EURUSD':symbols[0];
+      sel.innerHTML='';
+      symbols.forEach(function(symbol){sel.appendChild(h('option',{value:symbol,text:symbol}));});
+      sel.value=previous;sel.setAttribute('data-selected-symbol',sel.value);
+    }catch(e){/* Keep the default/current symbol available while broker discovery retries. */}
+    finally{sel.disabled=false;}
   }
 
   async function loadChart() {
-    var label = selectedLabel();
-    if (!label) { toast('Select an account first', 'warn'); return; }
-    var sym = $('ch-sym').value;
-    if (!sym) { noData('Choose an available symbol to display its chart.'); return; }
-    var tf = $('ch-tf').value || 'H1';
-    $('chart-price-label').textContent = sym + ' · ' + tf + ' · LOADING…';
-    try {
-      var j = await call('/api/accounts/' + encodeURIComponent(label) + '/candles/' + encodeURIComponent(sym) + '?timeframe=' + encodeURIComponent(tf) + '&count=200');
-      if (j.error) { noData(j.error); return; }
-      drawPriceChart(j.candles || []);
-    } catch (e) { noData(e.message); }
+    var label=selectedLabel();
+    if(!label){toast('Select an account first','warn');return;}
+    var sym=$('ch-sym').value||'EURUSD',tf=$('ch-tf').value||'H1';
+    var requestId=++S.chartRequest;
+    $('chart-price-label').textContent=sym+' · '+tf+' · '+(S.chartInFlight?'refreshing':'loading');
+    S.chartInFlight=true;
+    try{
+      var j=await call('/api/accounts/'+encodeURIComponent(label)+'/candles/'+encodeURIComponent(sym)+'?timeframe='+encodeURIComponent(tf)+'&count=200');
+      if(requestId!==S.chartRequest||selectedLabel()!==label)return;
+      if(j.error){$('chart-price-label').textContent=sym+' · '+tf+' · data unavailable';return;}
+      drawPriceChart(j.candles||[]);
+      $('chart-price-label').textContent=sym+' · '+tf+(j.cached?' · cached':' · updated');
+    }catch(e){
+      if(requestId===S.chartRequest)$('chart-price-label').textContent=sym+' · '+tf+' · refresh failed; previous chart retained';
+    }finally{if(requestId===S.chartRequest)S.chartInFlight=false;}
   }
 
   async function loadBacktestSymbols() {
@@ -11615,7 +11614,7 @@ _PORTAL_JS = r"""(function () {
       S.polling = setInterval(function () {
         if (document.visibilityState !== 'visible' || !selectedLabel()) return;
         refreshAccountData();
-        if (S.section === 'charts') loadChart();
+        if (S.section === 'charts' && !S.chartInFlight) loadChart();
       }, 15000);
     }
   });
