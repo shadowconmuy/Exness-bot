@@ -25,7 +25,7 @@ Environment variables (names only; never commit real values)
   DB_BACKUP_KEEP, EXNESS_MIN_GET_INTERVAL, SCALP_SCAN_BATCH_SIZE, EXNESSBOT_BRIDGE_TOKEN
 
 Mandatory risk limits (DEMO and REAL alike, enforced by RiskManager, not configurable):
-  10% max risk per trade | 10 max open positions per strategy | 10% max combined open risk per strategy | 5% daily loss limit per strategy
+  10% max risk per trade | 10 max open positions per strategy | independently configurable daily loss up to 20% per strategy
   There is no account-wide open-position ceiling; strategies are independent under those caps.
 """
 import os, json, time, hashlib, hmac, base64, secrets, smtplib, threading, math, copy
@@ -585,8 +585,7 @@ SESSION_SECRET = _persisted_secret()
 # adaptive learner can only make trading MORE conservative than this; none can exceed it.
 HARD_MAX_RISK_PER_TRADE = 0.10        # 10% maximum configured risk per trade
 HARD_MAX_OPEN_POSITIONS = 10          # per strategy (not an account-wide total)
-HARD_MAX_COMBINED_OPEN_RISK = 0.10    # 10% of equity per strategy open risk
-HARD_DAILY_LOSS_LIMIT = 0.05          # 5% of day-start equity per strategy (realized + floating)
+HARD_MAX_DAILY_LOSS_LIMIT = 0.20    # Maximum configurable daily loss per strategy
 
 def _fin(value, default=None):
     try:
@@ -699,17 +698,16 @@ class RiskManager:
 
     @classmethod
     def approve_entry(cls, *, equity, day_start_equity, positions, requested_risk,
-                      max_positions=HARD_MAX_OPEN_POSITIONS, max_combined=HARD_MAX_COMBINED_OPEN_RISK,
-                      daily_limit=HARD_DAILY_LOSS_LIMIT, daily_halted=False, emergency_stopped=False,
+                      max_positions=HARD_MAX_OPEN_POSITIONS, max_combined=None,
+                      daily_limit=HARD_MAX_DAILY_LOSS_LIMIT, daily_halted=False, emergency_stopped=False,
                       strategy=None, strategy_daily_loss_fraction=None):
         """Decide whether a new position may open and how much risk it may carry.
 
         When `strategy` is set (normal path for Scalp/Day/Swing/Scalp Money):
           - max open positions is counted only for that strategy
-          - combined open risk is measured only on that strategy's positions
           - daily loss is measured only for that strategy (see strategy_daily_loss_fraction)
-        There is no account-wide open-position ceiling. Each strategy is independent under the
-        per-strategy hard caps (10% / trade, 10 positions, 10% combined, 5% daily loss).
+        There is no account-wide position or combined-open-risk ceiling. Each strategy is
+        independently limited by its per-trade risk, position count and daily-loss setting.
         """
         def deny(reason, **details):
             return RiskDecision(False, 0.0, reason, details=details)
@@ -724,9 +722,8 @@ class RiskManager:
             max_pos = min(int(max_positions), HARD_MAX_OPEN_POSITIONS)
         except (TypeError, ValueError, OverflowError):
             return deny("maximum position setting is invalid")
-        combined = min(_fin(max_combined, 0.0) or 0.0, HARD_MAX_COMBINED_OPEN_RISK)
-        dlimit = min(_fin(daily_limit, 0.0) or 0.0, HARD_DAILY_LOSS_LIMIT)
-        if max_pos < 1 or combined <= 0 or dlimit <= 0:
+        dlimit = min(_fin(daily_limit, 0.0) or 0.0, HARD_MAX_DAILY_LOSS_LIMIT)
+        if max_pos < 1 or dlimit <= 0:
             return deny("risk limits are invalid")
         strategy_key = str(strategy or "").strip().lower() or None
         live_all = [p for p in (positions or []) if not (isinstance(p, dict) and p.get("pending_close"))]
@@ -757,7 +754,9 @@ class RiskManager:
                                 daily_loss_fraction=loss,
                                 details={"strategy": strategy_key, "strategy_positions": len(live),
                                          "account_positions": len(live_all)})
-        # Combined open risk is per strategy when strategy is provided
+        # No combined-open-risk budget: each approved trade is bounded by its own
+        # configured risk and the hard 10% per-trade ceiling. Daily loss is tracked
+        # independently per strategy using realized plus floating P&L.
         open_usd, unknown = cls.open_risk_usd(live, eq)
         if unknown:
             return RiskDecision(False, 0.0, "an open position has unknown stop-loss risk; refusing new entries",
@@ -766,16 +765,15 @@ class RiskManager:
         if request <= 0:
             return RiskDecision(False, 0.0, "requested risk is not a positive finite fraction",
                                 open_risk_usd=open_usd, daily_loss_fraction=loss)
-        combined_left = combined * eq - open_usd
-        daily_left = dlimit * start - (loss * start) - open_usd
-        allowed_usd = min(request * eq, combined_left, daily_left)
+        daily_left = max(0.0, dlimit * start - loss * start)
+        allowed_usd = min(request * eq, daily_left)
         if allowed_usd <= eq * 1e-6:
-            which = "combined open-risk" if combined_left <= daily_left else "daily-loss"
             scope = strategy_key or "account"
-            return RiskDecision(False, 0.0, f"{which} budget exhausted for {scope}", open_risk_usd=open_usd,
-                                daily_loss_fraction=loss,
-                                details={"combined_left_usd": combined_left, "daily_left_usd": daily_left,
-                                         "strategy": strategy_key})
+            return RiskDecision(False, 0.0, f"daily-loss budget exhausted for {scope}", open_risk_usd=open_usd,
+                                daily_loss_fraction=loss, details={"daily_left_usd": daily_left, "strategy": strategy_key})
+        return RiskDecision(True, min(allowed_usd / eq, HARD_MAX_RISK_PER_TRADE), "", open_usd, loss,
+                            {"daily_left_usd": daily_left, "open_positions": len(live_all),
+                             "strategy_positions": len(live), "strategy": strategy_key})
         return RiskDecision(True, min(allowed_usd / eq, HARD_MAX_RISK_PER_TRADE), "", open_usd, loss,
                             {"combined_left_usd": combined_left, "daily_left_usd": daily_left,
                              "open_positions": len(live_all), "strategy_positions": len(live),
@@ -7064,7 +7062,7 @@ def _with_retry(fn, *, attempts=3, base_delay=0.5, sleep=time.sleep, stop=None):
 
 STRATEGY_TIMEFRAME_SECONDS = {"scalp": 300, "scalp_money": 300, "day": 3600, "swing": 14400}
 ACCOUNT_SETTING_DEFAULTS = {
-    "mode": "scalp", "risk_per_trade": 0.005, "max_positions": 1, "max_combined_risk": HARD_MAX_COMBINED_OPEN_RISK,
+    "mode": "scalp", "risk_per_trade": 0.005, "max_positions": 1, "daily_loss_limit_pct": 5.0,
     "symbol_cooldown_seconds": 180, "currency_exposure_cap_pct": 2.0,
     "max_spread_atr_pct": 20.0, "max_atr_ratio_pct": 250.0, "max_slippage_atr_pct": 10.0,
     "stop_loss_atr": 2.0, "take_profit_atr": 3.0, "learning_direction_override": True,
@@ -7115,7 +7113,7 @@ def normalize_account_settings(raw):
         for key in ("risk_per_trade", "max_positions", "symbol_cooldown_seconds",
                     "max_spread_atr_pct", "max_atr_ratio_pct",
                     "max_slippage_atr_pct", "stop_loss_atr", "take_profit_atr",
-                    "adaptive_learning", "learning_direction_override", "structure_confirmation"):
+                    "adaptive_learning", "learning_direction_override", "structure_confirmation", "daily_loss_limit_pct"):
             if key in active_profile:
                 merged[key] = active_profile[key]
         if "max_positions" in active_profile:
@@ -7135,8 +7133,8 @@ def normalize_account_settings(raw):
     mode_key = str(merged.get("mode", "scalp")).lower()
     if mode_key in out["strategy_max_positions"]:
         out["max_positions"] = out["strategy_max_positions"][mode_key]
-    combined = _fin(merged["max_combined_risk"])
-    out["max_combined_risk"] = combined if combined and 0 < combined <= HARD_MAX_COMBINED_OPEN_RISK else HARD_MAX_COMBINED_OPEN_RISK
+    daily_cap = _fin(merged.get("daily_loss_limit_pct"), 5.0)
+    out["daily_loss_limit_pct"] = min(20.0, max(0.1, daily_cap if daily_cap is not None else 5.0))
     if str(merged["mode"]).lower() not in STRATEGY_TIMEFRAME_SECONDS:
         out["mode"] = "scalp"
     out["mode"] = str(out["mode"]).lower()
@@ -7171,12 +7169,8 @@ def account_settings_for_strategy(raw, strategy):
     if not math.isfinite(risk) or risk <= 0:
         risk = 0.005
     base["risk_per_trade"] = min(HARD_MAX_RISK_PER_TRADE, max(0.001, risk))
-    try:
-        combined = float(base.get("max_combined_risk", HARD_MAX_COMBINED_OPEN_RISK))
-    except (TypeError, ValueError, OverflowError):
-        combined = HARD_MAX_COMBINED_OPEN_RISK
-    planned = base["risk_per_trade"] * base["max_positions"]
-    base["max_combined_risk"] = min(HARD_MAX_COMBINED_OPEN_RISK, max(combined, planned))
+    daily_cap = _fin(profile.get("daily_loss_limit_pct", base.get("daily_loss_limit_pct", 5.0)), 5.0)
+    base["daily_loss_limit_pct"] = min(20.0, max(0.1, daily_cap if daily_cap is not None else 5.0))
     base["mode"] = name
     return base
 
@@ -7935,9 +7929,9 @@ class AccountEngine:
         except Exception:
             today_trades = []
         strat_loss = strategy_day_loss_fraction(start, positions, today_trades, strategy)
+        daily_limit = float(settings.get("daily_loss_limit_pct", 5.0)) / 100.0
         decision = RiskManager.approve_entry(equity=equity, day_start_equity=start, positions=positions,
-                                             requested_risk=requested, max_positions=max_open,
-                                             max_combined=settings["max_combined_risk"],
+                                             requested_risk=requested, max_positions=max_open, daily_limit=daily_limit,
                                              emergency_stopped=control["emergency_stopped"], strategy=strategy,
                                              strategy_daily_loss_fraction=strat_loss)
         if not decision.allowed: return self._reject(sig, "risk limit: " + decision.reason)
@@ -8011,8 +8005,8 @@ class AccountEngine:
                 return self._reject(sig, "broker has untracked positions; reconcile before ordering")
             final = RiskManager.approve_entry(equity=equity, day_start_equity=start, positions=stored, requested_risk=risk,
                                               max_positions=strategy_max_positions_for(settings, strategy),
-                                              max_combined=settings["max_combined_risk"], strategy=strategy,
-                                              strategy_daily_loss_fraction=strat_loss)
+                                              daily_limit=float(settings.get("daily_loss_limit_pct", 5.0)) / 100.0,
+                                              strategy=strategy, strategy_daily_loss_fraction=strat_loss)
             if not final.allowed or final.risk_fraction + 1e-9 < risk:
                 return self._reject(sig, "risk limit at submission: " + (final.reason or "budget changed"))
             created, row = self.db.create_order_intent(self.user_id, self.account_label, key, strategy, symbol, side, lots)
@@ -9233,7 +9227,7 @@ async def multi_save_settings(account_label: str, r: MultiSettingsRequest, reque
     previous = app_database.get_settings(user["id"], label) or {}
     allowed_strategies = ("scalp", "day", "swing", "scalp_money")
     profile_fields = {
-        "risk_per_trade": (0.001, 0.10), "max_positions": (1, 10),
+        "risk_per_trade": (0.001, 0.10), "max_positions": (1, 10), "daily_loss_limit_pct": (0.1, 20.0),
         "symbol_cooldown_seconds": (0, 7200),
         "max_spread_atr_pct": (1, 100), "max_atr_ratio_pct": (110, 1000),
         "max_slippage_atr_pct": (1, 50), "stop_loss_atr": (0.5, 8),
@@ -9313,7 +9307,7 @@ async def multi_save_settings(account_label: str, r: MultiSettingsRequest, reque
         cooldown = int(settings.get("symbol_cooldown_seconds", {
             "scalp": 180, "scalp_money": 180, "day": 600, "swing": 1200
         }.get(mode, 180)))
-        combined_cap = float(settings.get("max_combined_risk", max_combined))
+        daily_loss_cap = float(settings.get("daily_loss_limit_pct", 5.0))
         exposure_cap = float(settings.get("currency_exposure_cap_pct", 2.0))
         spread_cap = float(settings.get("max_spread_atr_pct", 20.0))
         volatility_cap = float(settings.get("max_atr_ratio_pct", 250.0))
@@ -9324,9 +9318,8 @@ async def multi_save_settings(account_label: str, r: MultiSettingsRequest, reque
         raise HTTPException(400, "Invalid execution guard settings")
     if not 0 <= cooldown <= 7200:
         raise HTTPException(400, "Symbol cooldown must be 0-7200 seconds")
-    combined_cap = max(combined_cap, min(max_combined, risk * count))
-    if not 0 < combined_cap <= max_combined:
-        raise HTTPException(400, f"Combined open risk must be at least configured per-trade risk and cannot exceed {max_combined*100:g}%")
+    if not 0.1 <= daily_loss_cap <= 20.0:
+        raise HTTPException(400, "Each strategy daily loss limit must be between 0.1% and 20%.")
     if not 0.05 <= exposure_cap <= 20 or not 1 <= spread_cap <= 100:
         raise HTTPException(400, "Currency exposure or spread ceiling is outside supported bounds")
     if not 110 <= volatility_cap <= 1000:
@@ -9337,7 +9330,7 @@ async def multi_save_settings(account_label: str, r: MultiSettingsRequest, reque
         raise HTTPException(400, "Stop loss and take profit must be between 0.5 and 8 / 0.5 and 12 ATR")
     settings.update({
         "symbol_cooldown_seconds": cooldown,
-        "max_combined_risk": combined_cap, "currency_exposure_cap_pct": exposure_cap,
+        "daily_loss_limit_pct": daily_loss_cap, "currency_exposure_cap_pct": exposure_cap,
         "max_spread_atr_pct": spread_cap, "max_atr_ratio_pct": volatility_cap,
         "max_slippage_atr_pct": slippage_cap,
         "stop_loss_atr": stop_atr,
@@ -10711,7 +10704,6 @@ _PORTAL_JS = r"""(function () {
       $('rk-per').textContent = fmtPct(settings.risk_per_trade);
       $('r-risk').value = settings.risk_per_trade;
     }
-    if (settings.max_combined_risk != null) $('rk-combined').textContent = fmtPct(settings.max_combined_risk);
     var caps = settings.strategy_max_positions || {};
     if ($('r-max-scalp')) $('r-max-scalp').value = caps.scalp != null ? caps.scalp : (settings.max_positions || 2);
     if ($('r-max-day')) $('r-max-day').value = caps.day != null ? caps.day : 2;
@@ -11136,7 +11128,7 @@ _PORTAL_JS = r"""(function () {
   function profileDefaults(mode) {
     var all = (S.settings && S.settings.strategy_profiles) || {};
     var p = all[mode] || {};
-    var defaults = { risk_per_trade: (S.settings && S.settings.risk_per_trade) || 0.005, max_positions: 2,
+    var defaults = { risk_per_trade: (S.settings && S.settings.risk_per_trade) || 0.005, max_positions: 2, daily_loss_limit_pct: 5,
       symbol_cooldown_seconds: mode === "swing" ? 1200 : mode === "day" ? 600 : 180,
       stop_loss_atr: 2, take_profit_atr: 3, max_spread_atr_pct: 20,
       max_atr_ratio_pct: 250, max_slippage_atr_pct: 10, adaptive_learning: true,
@@ -11150,7 +11142,7 @@ _PORTAL_JS = r"""(function () {
   function showStrategyProfile(mode) {
     S.profileMode = mode;
     var p = profileDefaults(mode);
-    var map = { "sp-risk": p.risk_per_trade * 100, "sp-positions": p.max_positions,
+    var map = { "sp-risk": p.risk_per_trade * 100, "sp-positions": p.max_positions, "sp-daily-loss": p.daily_loss_limit_pct,
       "sp-cooldown": p.symbol_cooldown_seconds,
       "sp-stop": p.stop_loss_atr, "sp-target": p.take_profit_atr, "sp-spread": p.max_spread_atr_pct,
       "sp-volatility": p.max_atr_ratio_pct, "sp-slippage": p.max_slippage_atr_pct };
@@ -11172,6 +11164,7 @@ _PORTAL_JS = r"""(function () {
     var p = {
       risk_per_trade: Number($("sp-risk").value) / 100,
       max_positions: Number($("sp-positions").value),
+      daily_loss_limit_pct: Number($("sp-daily-loss").value),
       symbol_cooldown_seconds: Number($("sp-cooldown").value),
       stop_loss_atr: Number($("sp-stop").value),
       take_profit_atr: Number($("sp-target").value),
@@ -11184,6 +11177,7 @@ _PORTAL_JS = r"""(function () {
     };
     if (!isFinite(p.risk_per_trade) || p.risk_per_trade < 0.001 || p.risk_per_trade > 0.10 ||
         !Number.isInteger(p.max_positions) || p.max_positions < 1 || p.max_positions > 10 ||
+        !isFinite(p.daily_loss_limit_pct) || p.daily_loss_limit_pct < 0.1 || p.daily_loss_limit_pct > 20 ||
         !Number.isInteger(p.symbol_cooldown_seconds) || p.symbol_cooldown_seconds < 0 || p.symbol_cooldown_seconds > 7200 ||
         p.stop_loss_atr < 0.5 || p.stop_loss_atr > 8 || p.take_profit_atr < 0.5 || p.take_profit_atr > 12 ||
         p.max_spread_atr_pct < 1 || p.max_spread_atr_pct > 100 ||
@@ -12047,7 +12041,8 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
           <div class="f"><label for="sp-risk">Risk per trade (%)</label><input id="sp-risk" type="number" min="0.1" max="10" step="0.1" value="1"></div>
           <div class="f"><label for="sp-positions">Maximum open positions</label><input id="sp-positions" type="number" min="1" max="10" step="1" value="2"></div>
           <div class="f"><label for="sp-cooldown">Symbol cooldown (seconds)</label><input id="sp-cooldown" type="number" min="0" max="7200" step="30" value="180"></div>
-            <div class="f"><label for="sp-stop">Stop loss (ATR)</label><input id="sp-stop" type="number" min="0.5" max="8" step="0.1" value="2"></div>
+            <div class="f"><label for="sp-daily-loss">Daily loss limit (0.1–20%)</label><input id="sp-daily-loss" type="number" min="0.1" max="20" step="0.1" value="5"></div>
+          <div class="f"><label for="sp-stop">Stop loss (ATR)</label><input id="sp-stop" type="number" min="0.5" max="8" step="0.1" value="2"></div>
           <div class="f"><label for="sp-target">Take profit (ATR)</label><input id="sp-target" type="number" min="0.5" max="12" step="0.1" value="3"></div>
           <div class="f"><label for="sp-spread">Maximum spread (% ATR)</label><input id="sp-spread" type="number" min="1" max="100" step="1" value="20"></div>
           <div class="f"><label for="sp-volatility">Volatility ceiling (% ATR)</label><input id="sp-volatility" type="number" min="110" max="1000" step="10" value="250"></div>
@@ -12124,10 +12119,9 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
   <!-- RISK -->
   <section class="sec" id="sec-risk">
     <div class="panel">
-      <div class="acct-head"><h2>Risk management</h2><p class="muted">Max open positions, combined open risk and daily loss are <strong>per strategy</strong>. Caps: up to 10% risk per trade, up to 10 positions per strategy, 10% combined open risk per strategy, 5% daily loss per strategy. No account-wide position ceiling.</p></div>
+      <div class="acct-head"><h2>Risk management</h2><p class="muted">Each strategy has its own daily-loss limit, adjustable from 0.1% to 20%. Risk per trade is capped at 10%, and each strategy can hold 1–10 positions. There is no combined open-risk ceiling.</p></div>
       <div class="grid3" id="risk-stats">
         <div class="stat"><div class="k">Risk per trade</div><div class="v" id="rk-per">—</div></div>
-        <div class="stat"><div class="k">Combined risk cap</div><div class="v" id="rk-combined">—</div></div>
         <div class="stat"><div class="k">Per-strategy position cap</div><div class="v">1–10</div></div>
       </div>
       <h3 style="margin-top:16px">Max positions per strategy</h3>
@@ -12273,7 +12267,7 @@ _TERMS_TEMPLATE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"
 <h1>Terms &amp; Risk Disclosure</h1><p class="muted" style="color:var(--muted)">Plain-language summary. Last updated 2026.</p>
 <h2>1. What ExnessBot is</h2><p>ExnessBot is software that connects to <em>your own</em> Exness account using API keys you provide and can place trades automatically according to settings you choose. It is not a broker, a financial adviser, or an investment service, and it is not affiliated with or endorsed by Exness.</p>
 <h2>2. Risk of loss</h2><p>Forex and CFD trading is leveraged and carries a substantial risk of losing some or all of your capital, including money you cannot afford to lose. Signals, automation, statistics, backtests and adaptive learning do not guarantee future results. Past performance does not predict future performance. Software can fail, brokers can reject or delay orders, and markets can gap through stop-losses.</p>
-<h2>3. Built-in limits are not a guarantee</h2><p>ExnessBot enforces a maximum configured risk of 10% per trade, up to 10 open positions per strategy, a 10% combined open-risk ceiling per strategy and a 5% daily loss stop on both DEMO and REAL accounts. These limits reduce, but do not remove, the chance of loss, and slippage or gaps can make actual losses larger than planned.</p>
+<h2>3. Built-in limits are not a guarantee</h2><p>ExnessBot enforces a maximum configured risk of 10% per trade, up to 10 open positions per strategy, and an independently configured daily-loss stop of up to 20% per strategy on both DEMO and REAL accounts. There is no combined open-risk ceiling. These settings do not prevent losses from exceeding planned amounts, and slippage or gaps can make actual losses larger than planned.</p>
 <h2>4. DEMO and REAL accounts</h2><p>Start with a DEMO account. REAL trading is enabled only when you authorize it for a specific account. You are solely responsible for that decision and for every order placed from your account. You can disable REAL trading at any time and use the emergency stop.</p>
 <h2>5. Your data and keys</h2><p>Your broker credentials are encrypted before storage and are used only for your own account. Other users cannot see them. The platform owner can manage user access (suspend or activate accounts) but does not need, and does not get, access to your keys or trading data through the app.</p>
 <h2>6. Your account</h2><p>You are responsible for keeping your password confidential and for activity under your account. Use a strong, unique password.</p>
