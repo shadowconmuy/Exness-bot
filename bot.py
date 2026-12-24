@@ -1583,11 +1583,6 @@ function updateUI(){
   const selectedRiskProfile=((S&&S.strategy_risk_profiles)||{})[mode]||{};
   if(selectedRiskProfile.max_positions)maxT=Number(selectedRiskProfile.max_positions);
   const configuredRiskPct=Number(selectedRiskProfile.risk_per_trade_pct||1);
-  const combinedInput=document.getElementById('combined-open-risk-input');
-  const combinedCapNow=Number((S&&S.max_combined_open_risk_pct)||10);
-  if(combinedInput&&document.activeElement!==combinedInput)combinedInput.value=combinedCapNow.toString();
-  const combinedLabel=document.getElementById('combined-open-risk-current');
-  if(combinedLabel)combinedLabel.textContent='NON-SCALP-MONEY OPEN RISK: '+Number((S&&S.open_risk_pct)||0).toFixed(3)+'% / '+combinedCapNow.toFixed(2)+'% · SCALP MONEY EXCLUDED';
   const basketPanel=document.getElementById('scalp-money-basket-settings');
   if(basketPanel)basketPanel.style.display=mode==='scalp_money'?'block':'none';
   const basketRR=document.getElementById('basket-tp-rr');
@@ -1613,7 +1608,6 @@ function updateUI(){
   document.getElementById('universe').textContent='INDEPENDENT';
   document.getElementById('max-trades').textContent=String(maxT);
   const positionStepper=document.getElementById('strategy-position-stepper');if(positionStepper)positionStepper.style.display='flex';
-  const combinedControl=document.getElementById('combined-risk-control');if(combinedControl)combinedControl.style.display=mode==='scalp_money'?'none':'flex';
   renderPos();updateEq();
 }
 async function toggleStrategy(strategy,enabled){
@@ -1628,11 +1622,6 @@ async function toggleStrategy(strategy,enabled){
   }catch(e){if(el)el.checked=!enabled;toast('Strategy update failed: '+e.message,'err');}
 }
 function setMode(m){mode=m;const p=((S&&S.strategy_risk_profiles)||{})[mode]||{};if(p.max_positions)maxT=p.max_positions;updateUI();}
-async function saveCombinedOpenRisk(){
-  const input=document.getElementById('combined-open-risk-input'),value=Number(input&&input.value);
-  if(!Number.isFinite(value)||value<0.25||value>10){toast('Combined open risk must be 0.25%–10%.','err');return;}
-  try{const r=await fetch('/api/risk/combined',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({max_combined_open_risk_pct:value})});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||('HTTP '+r.status));S={...(S||{}),...d};updateUI();toast('Account combined open-risk ceiling saved.','ok');}catch(e){toast('Could not save combined risk: '+e.message,'err');}
-}
 async function saveBasketRR(){
   const value=Number(document.getElementById('basket-tp-rr').value);
   if(!Number.isFinite(value)||value<0.5||value>3){toast('Basket R:R must be 0.5–3.0.','err');return;}
@@ -2337,9 +2326,7 @@ def configured_risk_per_trade():
     cap=DEMO_RISK_MAX_PCT/100.0
     return max(0.001,min(risk,cap))
 
-def max_combined_open_risk():
-    # Legacy compatibility shim. No combined open-risk ceiling is enforced.
-    return float("inf")
+
 
 _kc = {"m": None, "d": {}}
 def _kdf(salt): return hashlib.scrypt(KEYS_PASSPHRASE.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
@@ -5937,8 +5924,6 @@ def status(u: str = Depends(current_user)):
             "today_pnl": round(e - ds, 2) if ds > 0 and e > 0 else 0.0,
             "open_risk_pct": round(open_risk_pct, 4),
             "effective_risk_pct": round(effective_risk_pct, 4),
-            "available_open_risk_pct": round(available_open_risk_pct, 4),
-            "max_combined_open_risk_pct": round(max_combined_open_risk() * 100.0, 4),
             "stats": perf_stats(), "live_authorized": bool(live_authorization_valid())}
 
 def active_strategy_risks():
@@ -6012,25 +5997,6 @@ def set_strategy_risk(strategy: str, r: StrategyRiskReq, u: str = Depends(curren
         _save(STRATEGY_RISK_FILE, state)
     return {"ok": True, "strategy": strategy, **item}
 
-class CombinedOpenRiskReq(BaseModel):
-    max_combined_open_risk_pct: float
-
-@app.post("/api/risk/combined")
-def set_combined_open_risk(r: CombinedOpenRiskReq, u: str = Depends(current_user)):
-    mode = BOT_STATE.get("account_mode")
-    if mode not in ("DEMO", "REAL"):
-        raise HTTPException(403, "Connect and verify an Exness DEMO or REAL account before changing combined risk.")
-    value=float(r.max_combined_open_risk_pct)
-    if not math.isfinite(value) or not 0.25 <= value <= HARD_MAX_COMBINED_OPEN_RISK * 100.0:
-        raise HTTPException(400, "Combined open risk must be between 0.25% and 10% (mandatory ceiling).")
-    profile=save_account_risk_profile(mode, max_combined_open_risk_pct=round(value,2))
-    with POS_LOCK:
-        open_risk=sum(max(0.0,float(p.get("risk",0.0) or 0.0)) for p in BOT_STATE["positions"] if str(p.get("strategy")) != "scalp_money")*100.0
-    return {"ok":True,"max_combined_open_risk_pct":profile["max_combined_open_risk_pct"],"open_risk_pct":round(open_risk,4),"available_open_risk_pct":round(max(0.0,value-open_risk),4),"applies":"new entries; existing positions retain their original stops"}
-
-class PerTradeRiskReq(BaseModel):
-    risk_pct: float
-
 @app.get("/api/execution-settings")
 def get_execution_settings(u: str = Depends(current_user)):
     base = load_execution_settings()
@@ -6039,8 +6005,8 @@ def get_execution_settings(u: str = Depends(current_user)):
         profiles = {k: dict(v) for k, v in _MARKET_EXECUTION_STATE.items()}
     return {"auto_mode": True, "minimum_trades": learning["minimum_trades"],
             "per_strategy": learning["strategies"], "market_profiles": profiles,
-            "hard_safety_caps": {"combined_open_risk_pct": round(max_combined_open_risk() * 100.0, 4),
-                                 "max_open_positions_per_strategy": 10}}
+            "hard_safety_caps": {"max_open_positions_per_strategy": 10,
+                                 "max_daily_loss_per_strategy_pct": 20.0}}
 
 @app.get("/api/learning-status")
 def get_learning_status(u: str = Depends(current_user)):
@@ -8571,7 +8537,7 @@ async def system_status(request: Request):
             "email": email_status(), "email_configured": bool(GMAIL_USER and GMAIL_APP_PASSWORD),
             "public_base_url_set": bool(PUBLIC_BASE_URL), "controls": app_database.list_platform_controls(),
             "mandatory_limits": {"risk_per_trade_pct": HARD_MAX_RISK_PER_TRADE * 100, "max_positions": HARD_MAX_OPEN_POSITIONS,
-                                 "combined_open_risk_pct": HARD_MAX_COMBINED_OPEN_RISK * 100, "daily_loss_pct": HARD_DAILY_LOSS_LIMIT * 100}}
+                                 "max_daily_loss_per_strategy_pct": HARD_MAX_DAILY_LOSS_LIMIT * 100}}
 
 # ---------- registration & e-mail verification ----------
 @app.post("/api/users/register")
@@ -9187,7 +9153,7 @@ async def multi_account_status(account_label: str, request: Request):
             "platform_halt": app_database.get_platform_control("trading_halt", False) not in (False, None), "daily_risk": app_database.get_daily_risk(user["id"], today, label),
             "unresolved_orders": app_database.list_order_intents(user["id"], label, active_only=True),
             "limits": {"risk_per_trade_pct": HARD_MAX_RISK_PER_TRADE * 100, "max_positions": HARD_MAX_OPEN_POSITIONS,
-                       "combined_open_risk_pct": HARD_MAX_COMBINED_OPEN_RISK * 100, "daily_loss_pct": HARD_DAILY_LOSS_LIMIT * 100}}
+                       "max_daily_loss_per_strategy_pct": HARD_MAX_DAILY_LOSS_LIMIT * 100}}
 
 @app.get("/api/accounts/{account_label}/performance")
 async def multi_account_performance(account_label: str, request: Request):
@@ -9259,7 +9225,6 @@ async def multi_save_settings(account_label: str, r: MultiSettingsRequest, reque
     except (TypeError, ValueError): raise HTTPException(400, "Invalid risk settings")
     max_risk = HARD_MAX_RISK_PER_TRADE
     max_count = 10
-    max_combined = HARD_MAX_COMBINED_OPEN_RISK
     if not 0 < risk <= max_risk or not 1 <= count <= max_count:
         raise HTTPException(400, f"Account risk ceiling: {max_risk*100:g}% per trade and {max_count} positions per strategy")
     # Per-strategy max positions (optional dict). Each strategy is independent under the hard ceiling.
