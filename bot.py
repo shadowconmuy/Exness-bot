@@ -11308,7 +11308,7 @@ _PORTAL_JS = r"""(function () {
         toast('Commission and slippage must be 0–0.01.', 'err'); return;
       }
       var j = await call('/api/accounts/' + encodeURIComponent(label) + '/backtest', 'POST', {
-        symbol: ($('bt-sym').value || 'EURUSD').trim().toUpperCase(),
+        symbol: $('bt-sym').value,
         strategy: $('bt-strategy').value || 'scalp',
         commission: commission,
         slippage_fraction: slip,
