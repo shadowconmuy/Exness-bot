@@ -7370,7 +7370,7 @@ class AccountEngine:
         state = snap.get("account_state", {}) if isinstance(snap, dict) else {}
         raw = _fin(state.get("equity"))
         currency = str((account or {}).get("currency") or (account or {}).get("account_currency")
-                       or state.get("currency") or "").strip().upper()
+                       or state.get("currency") or state.get("account_currency") or "").strip().upper()
         if raw is None or raw <= 0 or not currency:
             raise BrokerError("Broker returned invalid equity or no account currency")
         fx_to_usd = account_currency_to_usd(self.client, currency)
