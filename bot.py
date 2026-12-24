@@ -7718,6 +7718,14 @@ class AccountEngine:
                 raise RuntimeError(self._cycle_discovery_error)
             try:
                 now = self._clock()
+                # Publish discovery progress before any potentially slow broker call.
+                statuses = self.state.setdefault("strategy_status", {})
+                for name in STRATEGY_TIMEFRAME_SECONDS:
+                    if self.state.get("strategy_running", {}).get(name):
+                        st = statuses.setdefault(name, {})
+                        st.update(discovery_stage="checking_cached_universe",
+                                  discovery_started_at=int(now), discovery_last_symbol=None,
+                                  discovery_error="")
                 # Start a fresh account-universe pass only initially or after a
                 # completed pass has aged out. Never discard an unfinished cursor.
                 refresh_due = (
@@ -7726,6 +7734,9 @@ class AccountEngine:
                         and now - self._discovery_refreshed_at >= 300)
                 )
                 if refresh_due:
+                    for name in STRATEGY_TIMEFRAME_SECONDS:
+                        if self.state.get("strategy_running", {}).get(name):
+                            statuses.setdefault(name, {})["discovery_stage"] = "fetching_instrument_list"
                     instruments = _with_retry(
                         self.client.get_instruments, sleep=self._sleep, stop=self._stop
                     )
@@ -7746,6 +7757,15 @@ class AccountEngine:
                     self._discovery_total = len(normalized)
                     self._discovery_checked = 0
 
+                for name in STRATEGY_TIMEFRAME_SECONDS:
+                    if self.state.get("strategy_running", {}).get(name):
+                        statuses.setdefault(name, {}).update(
+                            discovery_stage="checking_instrument_conditions",
+                            discovery_total=self._discovery_total,
+                            discovery_checked=self._discovery_checked,
+                            discovery_cursor=self._discovery_index,
+                            discovery_eligible_total=len(self._discovery_eligible),
+                            discovery_progress_pct=round(100.0 * self._discovery_index / max(1, self._discovery_total), 1))
                 instruments = self._discovery_instruments or []
                 try:
                     batch_size = max(1, min(30, int(os.getenv("EXNESS_DISCOVERY_BATCH_SIZE", "12"))))
@@ -7755,9 +7775,22 @@ class AccountEngine:
                 while self._discovery_index < stop_at and not self._stop.is_set():
                     sym = instruments[self._discovery_index]
                     self._discovery_index += 1
-                    if cache_instrument_conditions(self.client, sym):
+                    eligible = cache_instrument_conditions(self.client, sym)
+                    if eligible:
                         self._discovery_eligible.append(sym)
                     self._discovery_checked += 1
+                    # Keep dashboard diagnostics live while the shared batch is
+                    # running; otherwise all strategies appear frozen at 0/0.
+                    for name in STRATEGY_TIMEFRAME_SECONDS:
+                        if self.state.get("strategy_running", {}).get(name):
+                            st = statuses.setdefault(name, {})
+                            st.update(discovery_stage="checking_instrument_conditions",
+                                      discovery_last_symbol=sym,
+                                      discovery_total=self._discovery_total,
+                                      discovery_checked=self._discovery_checked,
+                                      discovery_cursor=self._discovery_index,
+                                      discovery_eligible_total=len(self._discovery_eligible),
+                                      discovery_progress_pct=round(100.0 * self._discovery_index / max(1, self._discovery_total), 1))
                 self._discovery_complete = self._discovery_index >= len(instruments)
                 self._cycle_symbols = tuple(self._discovery_eligible)
                 print(
@@ -7770,6 +7803,11 @@ class AccountEngine:
                 self._cycle_discovery_error = _redact_diagnostic_text(
                     f"{type(exc).__name__}: {exc}"
                 )
+                for name in STRATEGY_TIMEFRAME_SECONDS:
+                    if self.state.get("strategy_running", {}).get(name):
+                        st = self.state.setdefault("strategy_status", {}).setdefault(name, {})
+                        st.update(discovery_stage="error",
+                                  discovery_error=self._cycle_discovery_error)
                 raise
 
     # ---------------- entry scan ----------------
