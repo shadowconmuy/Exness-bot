@@ -1596,7 +1596,7 @@ function updateUI(){
   const openRiskPct=((S&&S.positions)||[]).filter(p=>String(p.strategy||'scalp')===mode).reduce((sum,p)=>sum+Number(p.risk||0),0)*100;
   const combinedCapPct=combinedCapNow;
   const riskCeiling=10;
-  if(riskInput){riskInput.min='0.5';riskInput.max='10';if(document.activeElement!==riskInput)riskInput.value=configuredRiskPct.toFixed(2).replace(/0+$/,'').replace(/\.$/,'');}
+  if(riskInput){riskInput.min='0.1';riskInput.max='10';if(document.activeElement!==riskInput)riskInput.value=configuredRiskPct.toFixed(2).replace(/0+$/,'').replace(/\.$/,'');}
   const riskCurrent=document.getElementById('risk-per-trade-current');
   if(riskCurrent)riskCurrent.textContent=mode==='scalp_money'?'SCALP MONEY OWN RISK: '+effectiveRiskPct.toFixed(2)+'% PER ENTRY · AUTO POSITION COUNT':'TARGET RISK: '+effectiveRiskPct.toFixed(3).replace(/0+$/,'').replace(/\.$/,'')+'% PER TRADE · OPEN: '+openRiskPct.toFixed(3)+'% / '+combinedCapPct.toFixed(2)+'% COMBINED';
   const adaptiveInput=document.getElementById('adaptive-mode');
@@ -1611,8 +1611,8 @@ function updateUI(){
   if(liveStatus)liveStatus.textContent=accountMode==='DEMO'?'DEMO ONLY · CONNECTED':'DEMO ONLY · NOT CONNECTED';
   document.getElementById('risk-per-trade').textContent=effectiveRiskPct.toFixed(2).replace(/0+$/,'').replace(/\.$/,'')+'% '+mode.toUpperCase();
   document.getElementById('universe').textContent='INDEPENDENT';
-  document.getElementById('max-trades').textContent=mode==='scalp_money'?'AUTO':maxT;
-  const positionStepper=document.getElementById('strategy-position-stepper');if(positionStepper)positionStepper.style.display=mode==='scalp_money'?'none':'flex';
+  document.getElementById('max-trades').textContent=String(maxT);
+  const positionStepper=document.getElementById('strategy-position-stepper');if(positionStepper)positionStepper.style.display='flex';
   const combinedControl=document.getElementById('combined-risk-control');if(combinedControl)combinedControl.style.display=mode==='scalp_money'?'none':'flex';
   renderPos();updateEq();
 }
@@ -1642,7 +1642,7 @@ async function saveRiskPerTrade(){
   const input=document.getElementById('risk-per-trade-input');
   const value=Number(input&&input.value);
   const accountMode=(S&&S.account_mode)||'UNKNOWN';
-  if(!Number.isFinite(value)||value<0.5||value>10){toast('Enter strategy risk from 0.5% to 10%.','err');return;}
+  if(!Number.isFinite(value)||value<0.1||value>10){toast('Enter strategy risk from 0.1% to 10%.','err');return;}
   try{
     const r=await fetch('/api/strategy-risk/'+mode,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({risk_per_trade_pct:value})});
     const d=await r.json().catch(()=>({}));
@@ -1678,7 +1678,7 @@ async function saveStrategyExitSettings(){
   }catch(e){toast('Exit settings update failed: '+e.message,'err');}
 }
 async function changeMax(d){
-  const cap=5,n=Math.max(1,Math.min(cap,maxT+d));
+  const cap=10,n=Math.max(1,Math.min(cap,maxT+d));
   if(n===maxT)return;
   try{
     const r=await fetch('/api/strategy-risk/'+mode,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({max_positions:n})});
@@ -2316,7 +2316,7 @@ def market_adaptive_execution_settings(strategy, learned, atr_ratio_pct=None):
         "symbol_cooldown_minutes": int(max(0, min(90, round(cooldown_base * (1.0 + 1.5 * stress))))),
         "max_atr_ratio_pct": round(max(140.0, min(500.0, atr_cap_base - 35.0 * min(stress, 1.0))), 1),
         "max_slippage_atr_pct": round(max(2.0, min(15.0, slippage_base * (1.0 - 0.25 * min(stress, 1.0)))), 1),
-        "max_open_positions": min(int(learned.get("max_open_positions", 5)), 5),
+        "max_open_positions": min(int(learned.get("max_open_positions", 10)), 10),
         "currency_exposure_cap_pct": min(float(learned.get("currency_exposure_cap_pct", 20.0)), 20.0),
         "market_regime": "HIGH_VOLATILITY" if stress >= 0.75 else ("ELEVATED" if stress >= 0.25 else "NORMAL"),
         "volatility_stress": round(stress, 2),
@@ -5071,7 +5071,7 @@ class Engine:
                 if atr_regime > 300 or spread_quality > 20: risk *= 0.5
                 elif atr_regime > 220 or spread_quality > 15: risk *= 0.75
             else:
-                max_open = max(1, min(int(risk_profile["max_positions"]), 5))
+                max_open = max(1, min(int(risk_profile["max_positions"]), 10))
             learning_session = adaptive_session_utc()
             context_ok, context_reason = adaptive.should_allow_context(
                 ADAPTIVE_LEARNING_FILE, strategy, sym, learning_session, sig.get("side"))
@@ -6048,7 +6048,7 @@ def get_execution_settings(u: str = Depends(current_user)):
     return {"auto_mode": True, "minimum_trades": learning["minimum_trades"],
             "per_strategy": learning["strategies"], "market_profiles": profiles,
             "hard_safety_caps": {"combined_open_risk_pct": round(max_combined_open_risk() * 100.0, 4),
-                                 "daily_trade_limit": None, "max_open_positions_per_strategy": 5, "scalp_money_daily_quota": None}}
+                                 "max_open_positions_per_strategy": 10}}
 
 @app.get("/api/learning-status")
 def get_learning_status(u: str = Depends(current_user)):
@@ -6091,7 +6091,7 @@ class ScalpMoneyStageReq(BaseModel):
 @app.get("/api/scalp-money/stage")
 def get_scalp_money_stage(u: str = Depends(current_user)):
     stage = load_scalp_money_stage()
-    return {"stage": stage, "config": SCALP_MONEY_STAGES[stage], "daily_trade_quota": None}
+    return {"stage": stage, "config": SCALP_MONEY_STAGES[stage]}
 
 @app.post("/api/scalp-money/stage")
 def set_scalp_money_stage(r: ScalpMoneyStageReq, u: str = Depends(current_user)):
@@ -7852,8 +7852,7 @@ class AccountEngine:
                 base_exec = {
                     "max_spread_atr_pct": float(settings.get("max_spread_atr_pct", 25.0)),
                     "symbol_cooldown_minutes": max(0, int(float(settings.get("symbol_cooldown_seconds", 180)) / 60)),
-                    "max_trades_per_day": int(settings.get("max_trades_per_day", 10)),
-                    "max_open_positions": int(strategy_max_positions_for(settings, strategy)),
+                                        "max_open_positions": int(strategy_max_positions_for(settings, strategy)),
                     "max_atr_ratio_pct": float(settings.get("max_atr_ratio_pct", 250.0)),
                     "currency_exposure_cap_pct": float(settings.get("currency_exposure_cap_pct", 2.0)),
                     "max_slippage_atr_pct": float(settings.get("max_slippage_atr_pct", 10.0)),
@@ -7872,10 +7871,6 @@ class AccountEngine:
                     exec_settings["symbol_cooldown_seconds"] = max(
                         int(exec_settings.get("symbol_cooldown_seconds", 0) or 0),
                         int(learned["symbol_cooldown_minutes"]) * 60)
-                if "max_trades_per_day" in learned and learned["max_trades_per_day"] is not None:
-                    exec_settings["max_trades_per_day"] = min(
-                        int(exec_settings.get("max_trades_per_day", 10)),
-                        int(learned["max_trades_per_day"]))
             except Exception:
                 pass
         spread = spread_cost_metrics(bid, ask, atr_value, target_atr)
@@ -11168,7 +11163,7 @@ _PORTAL_JS = r"""(function () {
       learning_direction_override: $("sp-direction").checked,
       structure_confirmation: $("sp-structure").checked
     };
-    if (!isFinite(p.risk_per_trade) || p.risk_per_trade <= 0 || p.risk_per_trade > 0.10 ||
+    if (!isFinite(p.risk_per_trade) || p.risk_per_trade < 0.001 || p.risk_per_trade > 0.10 ||
         !Number.isInteger(p.max_positions) || p.max_positions < 1 || p.max_positions > 10 ||
         !Number.isInteger(p.symbol_cooldown_seconds) || p.symbol_cooldown_seconds < 0 || p.symbol_cooldown_seconds > 7200 ||
         p.stop_loss_atr < 0.5 || p.stop_loss_atr > 8 || p.take_profit_atr < 0.5 || p.take_profit_atr > 12 ||
@@ -11212,6 +11207,7 @@ _PORTAL_JS = r"""(function () {
       risk_per_trade: Number($('r-risk').value) || undefined,
       max_positions: strategyMax[activeMode] || strategyMax.scalp,
       strategy_max_positions: strategyMax,
+      strategy_profiles: (function () { var profiles = Object.assign({}, (S.settings && S.settings.strategy_profiles) || {}); Object.keys(strategyMax).forEach(function (name) { profiles[name] = Object.assign({}, profiles[name] || {}, { max_positions: strategyMax[name] }); }); var selectedRisk = Number($('r-risk').value); if (isFinite(selectedRisk) && selectedRisk > 0) profiles[activeMode] = Object.assign({}, profiles[activeMode] || {}, { risk_per_trade: selectedRisk }); return profiles; })(),
     });
     Object.keys(settings).forEach(function (k) { if (settings[k] === undefined || settings[k] === '' || (typeof settings[k] === 'number' && !isFinite(settings[k]))) delete settings[k]; });
     try {
@@ -12026,7 +12022,7 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
           <button class="btn sm ghost" type="button" data-profile-mode="scalp_money">Scalp Money</button>
         </div>
         <form id="form-strategy-profile" class="fgrid" novalidate>
-          <div class="f"><label for="sp-risk">Risk per trade (%)</label><input id="sp-risk" type="number" min="0.1" max="10" step="0.01" value="0.5"></div>
+          <div class="f"><label for="sp-risk">Risk per trade (%)</label><input id="sp-risk" type="number" min="0.1" max="10" step="0.1" value="1"></div>
           <div class="f"><label for="sp-positions">Maximum open positions</label><input id="sp-positions" type="number" min="1" max="10" step="1" value="2"></div>
           <div class="f"><label for="sp-cooldown">Symbol cooldown (seconds)</label><input id="sp-cooldown" type="number" min="0" max="7200" step="30" value="180"></div>
             <div class="f"><label for="sp-stop">Stop loss (ATR)</label><input id="sp-stop" type="number" min="0.5" max="8" step="0.1" value="2"></div>
@@ -12106,7 +12102,7 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
   <!-- RISK -->
   <section class="sec" id="sec-risk">
     <div class="panel">
-      <div class="acct-head"><h2>Risk management</h2><p class="muted">Max open positions, combined open risk and daily loss are <strong>per strategy</strong>. Caps: 2% risk / trade, up to 10 positions per strategy, 10% combined open risk per strategy, 5% daily loss per strategy. No account-wide position ceiling.</p></div>
+      <div class="acct-head"><h2>Risk management</h2><p class="muted">Max open positions, combined open risk and daily loss are <strong>per strategy</strong>. Caps: 10% risk / trade, up to 10 positions per strategy, 10% combined open risk per strategy, 5% daily loss per strategy. No account-wide position ceiling.</p></div>
       <div class="grid3" id="risk-stats">
         <div class="stat"><div class="k">Risk per trade</div><div class="v" id="rk-per">—</div></div>
         <div class="stat"><div class="k">Combined risk cap</div><div class="v" id="rk-combined">—</div></div>
