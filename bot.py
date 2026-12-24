@@ -7390,14 +7390,27 @@ class AccountEngine:
     def _read_equity(self, account):
         snap = _with_retry(self.client.get_trading_snapshot, sleep=self._sleep, stop=self._stop)
         state = snap.get("account_state", {}) if isinstance(snap, dict) else {}
+        if not isinstance(state, dict):
+            raise BrokerError("Exness trading snapshot has no valid account_state object")
+        account = account if isinstance(account, dict) else {}
+        settings = account.get("settings") if isinstance(account.get("settings"), dict) else {}
+
+        # Exness account configuration can expose currency under settings.currency.
+        # The dashboard snapshot endpoint already supports this documented response shape;
+        # keep the engine's risk/sizing path consistent with it.
         raw = _fin(state.get("equity"))
-        currency = str((account or {}).get("currency") or (account or {}).get("account_currency")
+        currency = str(account.get("currency") or account.get("account_currency")
+                       or settings.get("currency") or settings.get("account_currency")
                        or state.get("currency") or state.get("account_currency") or "").strip().upper()
-        if raw is None or raw <= 0 or not currency:
-            raise BrokerError("Broker returned invalid equity or no account currency")
+        if raw is None or raw <= 0:
+            raise BrokerError("Exness trading snapshot did not provide a valid positive account_state.equity")
+        if not currency:
+            raise BrokerError("Exness account currency is missing from account details and settings")
+        account_type = (account.get("account_type") or account.get("type")
+                        or settings.get("account_type") or settings.get("type"))
         apply_account_profile_to_client(self.client, {
             "currency": currency,
-            "account_type": (account or {}).get("account_type") or (account or {}).get("type")
+            "account_type": account_type
         })
         fx_to_usd = account_currency_to_usd(self.client, currency)
         equity = raw * fx_to_usd
