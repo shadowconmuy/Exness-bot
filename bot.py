@@ -9206,6 +9206,22 @@ async def multi_scanner(account_label: str, request: Request):
     except Exception as exc:
         return {"ranking": [], "error": _redact_diagnostic_text(exc), "account_label": label}
 
+@app.get("/api/accounts/{account_label}/instruments")
+async def multi_account_instruments(account_label: str, request: Request):
+    """List symbols available through this user's selected broker account."""
+    user, label, _meta = _owned_account(request, account_label)
+    try:
+        runtime = _MULTI_RUNTIMES.get(user["id"], label)
+        items = runtime.client.get_instruments()
+        symbols = sorted({str(x.get("symbol", "")).strip().upper()
+                          for x in (items or [])
+                          if isinstance(x, dict) and x.get("symbol") and _sym_ok(str(x.get("symbol", "")).strip())})
+        return {"symbols": symbols, "account_label": label}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        return {"symbols": [], "error": _redact_diagnostic_text(exc), "account_label": label}
+
 @app.get("/api/accounts/{account_label}/candles/{sym}")
 async def multi_candles(account_label: str, sym: str, request: Request, timeframe: str = "H1", count: int = 100):
     """Price candles for charts, scoped to the selected account's broker connection."""
@@ -10126,7 +10142,7 @@ _PORTAL_JS = r"""(function () {
       btn.classList.toggle('active', btn.getAttribute('data-more-sec') === name);
     });
     if (name !== 'accounts' && selectedLabel()) refreshAccountData();
-    if (name === 'charts' && selectedLabel()) loadChart();
+    if (name === 'charts' && selectedLabel()) loadChartSymbols().then(loadChart);
     if (name === 'overview' && selectedLabel()) renderUserScanner();
   }
 
@@ -10973,6 +10989,7 @@ _PORTAL_JS = r"""(function () {
     renderNavAccountHint();
     if($('portal-context-meta'))$('portal-context-meta').textContent='Selected account · '+S.selected;
     refreshAccountData();
+    if (S.section === 'charts') loadChartSymbols().then(loadChart);
   });
 
   $('btn-signout').addEventListener('click', async function () {
@@ -11213,11 +11230,38 @@ _PORTAL_JS = r"""(function () {
     if (lbl) lbl.textContent = 'LAST ' + lc.toFixed(lc > 100 ? 2 : 5);
   }
 
+  async function loadChartSymbols() {
+    var label = selectedLabel(), sel = $('ch-sym');
+    if (!sel) return;
+    if (!label) { sel.innerHTML = '<option value="">Select an account first</option>'; return; }
+    sel.disabled = true;
+    sel.innerHTML = '<option value="">Loading available symbols…</option>';
+    try {
+      var data = await call('/api/accounts/' + encodeURIComponent(label) + '/instruments');
+      var symbols = Array.isArray(data.symbols) ? data.symbols : [];
+      var previous = sel.getAttribute('data-selected-symbol') || sel.value || 'EURUSD';
+      sel.innerHTML = '';
+      if (!symbols.length) {
+        sel.appendChild(h('option', { value: '', text: data.error ? 'Could not load symbols' : 'No symbols available' }));
+        if (data.error) noData('Could not load available symbols: ' + data.error);
+        return;
+      }
+      symbols.forEach(function (symbol) { sel.appendChild(h('option', { value: symbol, text: symbol })); });
+      sel.value = symbols.indexOf(previous) >= 0 ? previous : (symbols.indexOf('EURUSD') >= 0 ? 'EURUSD' : symbols[0]);
+      sel.setAttribute('data-selected-symbol', sel.value);
+    } catch (e) {
+      sel.innerHTML = '<option value="">Could not load symbols</option>';
+      noData('Could not load available symbols: ' + e.message);
+    } finally { sel.disabled = false; }
+  }
+
   async function loadChart() {
     var label = selectedLabel();
     if (!label) { toast('Select an account first', 'warn'); return; }
-    var sym = ($('ch-sym').value || 'EURUSD').trim().toUpperCase();
+    var sym = $('ch-sym').value;
+    if (!sym) { noData('Choose an available symbol to display its chart.'); return; }
     var tf = $('ch-tf').value || 'H1';
+    $('chart-price-label').textContent = sym + ' · ' + tf + ' · LOADING…';
     try {
       var j = await call('/api/accounts/' + encodeURIComponent(label) + '/candles/' + encodeURIComponent(sym) + '?timeframe=' + encodeURIComponent(tf) + '&count=200');
       if (j.error) { noData(j.error); return; }
@@ -11301,7 +11345,11 @@ _PORTAL_JS = r"""(function () {
   }
 
   $('btn-scan') && $('btn-scan').addEventListener('click', runScanner);
-  $('btn-load-chart') && $('btn-load-chart').addEventListener('click', loadChart);
+  $('ch-sym') && $('ch-sym').addEventListener('change', function () {
+    $('ch-sym').setAttribute('data-selected-symbol', $('ch-sym').value);
+    loadChart();
+  });
+  $('ch-tf') && $('ch-tf').addEventListener('change', loadChart);
   $('form-backtest') && $('form-backtest').addEventListener('submit', runBacktest);
   $('btn-news') && $('btn-news').addEventListener('click', loadNews);
 
@@ -11756,11 +11804,10 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
       <div class="chart-box"><canvas id="price-chart" width="800" height="240"></canvas></div>
       <div class="empty hidden" id="chart-empty">No candles loaded.</div>
       <div class="fgrid" style="margin-top:14px">
-        <div class="f"><label for="ch-sym">Symbol</label><input id="ch-sym" value="EURUSD" maxlength="20"></div>
+        <div class="f"><label for="ch-sym">Select symbol</label><select id="ch-sym" aria-label="Select a trading symbol"><option value="">Select an account first</option></select></div>
         <div class="f"><label for="ch-tf">Timeframe</label>
           <select id="ch-tf"><option>M5</option><option>M15</option><option>M30</option><option selected>H1</option><option>H4</option><option>D1</option></select>
         </div>
-        <div class="f" style="align-self:end"><button class="btn" id="btn-load-chart" type="button">Load chart</button></div>
       </div>
     </div>
   </section>
