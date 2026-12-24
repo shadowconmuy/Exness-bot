@@ -7696,7 +7696,14 @@ class AccountEngine:
                     if sig: signals.append(sig)
                 signals.sort(key=lambda x: float(x.get("quality_score", 0)), reverse=True)
         elif mode == "swing":
-            signals = [x for x in (safely(swing_sigs, self.client, symbols[:20]) or []) if x["symbol"] not in held]
+            # Swing trades only symbols explicitly saved in this account's Swing watchlist.
+            swing_watchlist = settings.get("swing_watchlist", [])
+            swing_symbols = [symbol for symbol in swing_watchlist if symbol in symbols]
+            if swing_symbols:
+                signals = [x for x in (safely(swing_sigs, self.client, swing_symbols) or [])
+                           if x.get("symbol") in swing_symbols and x.get("symbol") not in held]
+            else:
+                signals = []
         elif mode == "day":
             wl = [x for x in settings["whitelist"] if x in symbols]
             signals = [x for x in (safely(day_sigs, self.client, wl) or []) if x["symbol"] not in held]
