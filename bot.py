@@ -6273,39 +6273,81 @@ def candles(sym: str, timeframe: str = "H4", count: int = 100, u: str = Depends(
     except Exception as e:
         return {"candles": [], "error": _safe_err(e)}
 
-_scan_cache = {"t": 0.0, "d": None}
+_scan_cache = {"t": 0.0, "d": None, "error": None, "started_at": None,
+               "completed_at": None, "running": False}
 _scan_offset = [0]
-@app.get("/api/scanner")
-def scanner(u: str = Depends(current_user)):
-    print("[market scanner] request received")
-    if _scan_cache["d"] is not None and time.time() - _scan_cache["t"] < 60:
-        print("[market scanner] serving cached ranking")
-        return _scan_cache["d"]
+_scan_lock = threading.RLock()
+
+
+def _run_market_scanner():
+    """Refresh scanner results off the request thread so slow broker calls cannot 502 the UI."""
+    global _scan_offset
     try:
+        print("[market scanner] background refresh started")
         c = get_client()
         instruments = c.get_instruments()
-        # One eligibility discovery per scan; rotate through a bounded batch.
-        start = _scan_offset[0]
+        # One eligibility discovery per refresh; rotate through a bounded batch.
+        with _scan_lock:
+            start = _scan_offset[0]
         ranked, meta = rank_tradable(c, instruments, scan=10, offset=start, return_meta=True)
-        eligible_count = meta["eligible"]
-        _scan_offset[0] = (start + max(1, meta["checked"])) % max(1, eligible_count)
+        eligible_count = int(meta.get("eligible", 0) or 0)
+        next_offset = (start + max(1, int(meta.get("checked", 0) or 0))) % max(1, eligible_count)
         out = [{"symbol": r["symbol"], "net": round(r["net"], 2)} for r in ranked]
-        res = {"ranking": out[:10], "scanned_batch": meta["checked"],
-               "eligible_instruments": eligible_count, "next_offset": _scan_offset[0],
-               "rejected": meta["rejected"]}
+        res = {"ranking": out[:10], "scanned_batch": meta.get("checked", 0),
+               "eligible_instruments": eligible_count, "next_offset": next_offset,
+               "rejected": meta.get("rejected", {}),
+               "scanning": False, "updated_at": int(time.time())}
         if not out:
             res["message"] = "No markets passed candle, quote and volatility checks in this batch."
             print("[market scanner] no qualifying markets; eligible=%s checked=%s offset=%s" %
-                  (eligible_count, meta["checked"], start))
+                  (eligible_count, meta.get("checked", 0), start))
         else:
             print("[market scanner] eligible=%s checked=%s returned=%s" %
-                  (eligible_count, meta["checked"], len(out[:10])))
+                  (eligible_count, meta.get("checked", 0), len(out[:10])))
+        with _scan_lock:
+            _scan_offset[0] = next_offset
+            _scan_cache.update(t=time.time(), d=res, error=None,
+                               completed_at=int(time.time()), running=False)
     except Exception as e:
         err = _safe_err(e)
-        print("[market scanner] failed: " + err)
-        return {"ranking": [], "error": err}
-    _scan_cache.update(t=time.time(), d=res)
-    return res
+        print("[market scanner] background refresh failed: " + err)
+        with _scan_lock:
+            _scan_cache.update(error=err, completed_at=int(time.time()), running=False)
+    finally:
+        with _scan_lock:
+            _scan_cache["running"] = False
+
+
+@app.get("/api/scanner")
+def scanner(u: str = Depends(current_user)):
+    print("[market scanner] request received")
+    now = time.time()
+    with _scan_lock:
+        age = now - _scan_cache["t"] if _scan_cache["t"] else None
+        fresh = _scan_cache["d"] is not None and age is not None and age < 60
+        if not fresh and not _scan_cache["running"]:
+            _scan_cache.update(running=True, started_at=int(now), error=None)
+            worker = threading.Thread(target=_run_market_scanner,
+                                      name="market-scanner-refresh", daemon=True)
+            try:
+                worker.start()
+            except Exception as exc:
+                _scan_cache.update(running=False, error=_safe_err(exc),
+                                   completed_at=int(time.time()))
+                print("[market scanner] could not start background refresh: " + _scan_cache["error"])
+        data = copy.deepcopy(_scan_cache["d"]) if _scan_cache["d"] is not None else {
+            "ranking": [], "scanned_batch": 0, "eligible_instruments": 0,
+            "rejected": {}}
+        data.update(scanning=bool(_scan_cache["running"]),
+                    scanner_error=_scan_cache["error"],
+                    scan_started_at=_scan_cache["started_at"],
+                    scan_completed_at=_scan_cache["completed_at"],
+                    cache_age_seconds=round(age, 1) if age is not None else None)
+    if data["scanning"]:
+        data.setdefault("message", "Scanner refresh is running; showing the latest available results.")
+    elif data.get("scanner_error") and not data.get("ranking"):
+        data["message"] = "Scanner refresh failed. Check server logs; retrying on the next request."
+    return data
 
 @app.get("/api/news-calendar")
 def news_calendar(request: Request, u: str = Depends(current_user)):
