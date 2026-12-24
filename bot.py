@@ -7156,11 +7156,14 @@ def account_settings_for_strategy(raw, strategy):
     if isinstance(profile, dict):
         base.update(profile)
     caps = base.get("strategy_max_positions") or ACCOUNT_SETTING_DEFAULTS["strategy_max_positions"]
+    caps = dict(caps) if isinstance(caps, dict) else dict(ACCOUNT_SETTING_DEFAULTS["strategy_max_positions"])
     try:
         slots = int(profile.get("max_positions", caps.get(name, base.get("max_positions", 1))))
     except (TypeError, ValueError, OverflowError):
         slots = 1
     base["max_positions"] = max(1, min(10, slots))
+    caps[name] = base["max_positions"]
+    base["strategy_max_positions"] = caps
     try:
         risk = float(profile.get("risk_per_trade", base.get("risk_per_trade", 0.005)))
     except (TypeError, ValueError, OverflowError):
