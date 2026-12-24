@@ -516,7 +516,7 @@ def _al_get_status(path,base):
     for name in _al_STRATEGIES:
         settings,info=_al_profile(name,base,state[name])
         profiles[name]={**info,"settings":settings,"stored_trades":len(state[name]),"context_warnings":_al_context_warnings(state[name])[:10],"validation":_al_validation_report(state[name]),"direction_learning":_al_direction_summary(state[name]),"setup_performance":{setup:_al_metrics([r for r in state[name] if r.get("setup_type")==setup]) for setup in ("trend_pullback","range_breakout","liquidity_sweep")} if name=="scalp_money" else {}}
-    return {"enabled":True,"version":4,"method":"independent per-strategy risk learning plus validated opposite-direction selection using chronological 70/30 holdout evidence","minimum_trades":_al_MIN_SAMPLE,"window_trades":_al_WINDOW,"context_minimum_trades":_al_CONTEXT_MIN,"validation_minimum_trades":40,"validation_split":"chronological 70/30","strategies":profiles,"safety":{"changes_risk_size":False,"changes_direction_or_signal_rules":True,"direction_changes_require_24_closed_broker_realised_trades_per_side_in_exact_context_and_train_holdout_approval":True,"market_regime_adapts_stop_target":True,"learned_outcomes_change_stop_target":False,"max_combined_open_risk_pct":HARD_MAX_COMBINED_OPEN_RISK*100.0,"can_raise_risk":False,"can_bypass_risk_manager":False,"can_authorize_trading":False,"mandatory_limits":{"risk_per_trade_pct":HARD_MAX_RISK_PER_TRADE*100.0,"max_positions":HARD_MAX_OPEN_POSITIONS,"combined_open_risk_pct":HARD_MAX_COMBINED_OPEN_RISK*100.0,"daily_loss_pct":HARD_DAILY_LOSS_LIMIT*100.0},"demo_testing_only":False,"unvalidated_context_proposals_are_not_applied":True}}
+    return {"enabled":True,"version":4,"method":"independent per-strategy risk learning plus validated opposite-direction selection using chronological 70/30 holdout evidence","minimum_trades":_al_MIN_SAMPLE,"window_trades":_al_WINDOW,"context_minimum_trades":_al_CONTEXT_MIN,"validation_minimum_trades":40,"validation_split":"chronological 70/30","strategies":profiles,"safety":{"changes_risk_size":False,"changes_direction_or_signal_rules":True,"direction_changes_require_24_closed_broker_realised_trades_per_side_in_exact_context_and_train_holdout_approval":True,"market_regime_adapts_stop_target":True,"learned_outcomes_change_stop_target":False,"can_raise_risk":False,"can_bypass_risk_manager":False,"can_authorize_trading":False,"mandatory_limits":{"risk_per_trade_pct":HARD_MAX_RISK_PER_TRADE*100.0,"max_positions":HARD_MAX_OPEN_POSITIONS,"max_daily_loss_per_strategy_pct":HARD_MAX_DAILY_LOSS_LIMIT*100.0},"demo_testing_only":False,"unvalidated_context_proposals_are_not_applied":True}}
 
 
 class _AdaptiveLearningFacade:
@@ -5935,9 +5935,8 @@ def status(u: str = Depends(current_user)):
     if eq: day_start(eq)
     with POS_LOCK: ps = [dict(p) for p in BOT_STATE["positions"]]
     ds = BOT_STATE["day_start_equity"]; e = BOT_STATE["equity"]
-    open_risk_pct = sum(float(p.get("risk", 0.0) or 0.0) for p in ps if str(p.get("strategy")) != "scalp_money") * 100.0
+    open_risk_pct = sum(float(p.get("risk", 0.0) or 0.0) for p in ps) * 100.0
     effective_risk_pct = configured_risk_per_trade() * 100.0
-    available_open_risk_pct = max(0.0, max_combined_open_risk() * 100.0 - open_risk_pct)
     mode=BOT_STATE.get("account_mode")
     risk_profile=account_risk_profile(mode)
     risk_limits = {"max_per_trade_pct": LIVE_MAX_RISK_PER_TRADE*100.0 if mode=="REAL" else DEMO_RISK_MAX_PCT,
@@ -6048,23 +6047,9 @@ def set_per_trade_risk(r: PerTradeRiskReq, u: str = Depends(current_user)):
         save_account_risk_profile(mode,risk_per_trade_pct=value)
         BOT_STATE["risk_per_trade"]=value/100.0
     effective = configured_risk_per_trade() * 100.0
-    with POS_LOCK:
-        open_risk = sum(float(p.get("risk", 0.0) or 0.0) for p in BOT_STATE["positions"]) * 100.0
-    available = max(0.0, max_combined_open_risk() * 100.0 - open_risk)
-    print(
-        f"[settings] per-trade risk updated: configured={value:.2f}% "
-        f"effective_max={effective:.3f}% open={open_risk:.3f}% "
-        f"remaining_combined={available:.3f}%"
-    )
-    return {
-        "ok": True,
-        "risk_per_trade": BOT_STATE["risk_per_trade"],
-        "effective_risk_pct": round(effective, 4),
-        "open_risk_pct": round(open_risk, 4),
-        "available_open_risk_pct": round(available, 4),
-        "max_combined_open_risk_pct": round(max_combined_open_risk() * 100.0, 4),
-        "applies": "next_order",
-    }
+    print(f"[settings] per-trade risk updated: configured={value:.2f}% effective_max={effective:.3f}%")
+    return {"ok": True, "risk_per_trade": BOT_STATE["risk_per_trade"],
+            "effective_risk_pct": round(effective, 4), "applies": "next_order"}
 
 class ScalpMoneyStageReq(BaseModel):
     stage: str
