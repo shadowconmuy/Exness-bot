@@ -10143,6 +10143,7 @@ _PORTAL_JS = r"""(function () {
     });
     if (name !== 'accounts' && selectedLabel()) refreshAccountData();
     if (name === 'charts' && selectedLabel()) loadChartSymbols().then(loadChart);
+    if (name === 'backtest' && selectedLabel()) loadBacktestSymbols();
     if (name === 'overview' && selectedLabel()) renderUserScanner();
   }
 
@@ -10990,6 +10991,7 @@ _PORTAL_JS = r"""(function () {
     if($('portal-context-meta'))$('portal-context-meta').textContent='Selected account · '+S.selected;
     refreshAccountData();
     if (S.section === 'charts') loadChartSymbols().then(loadChart);
+    if (S.section === 'backtest') loadBacktestSymbols();
   });
 
   $('btn-signout').addEventListener('click', async function () {
@@ -11269,6 +11271,31 @@ _PORTAL_JS = r"""(function () {
     } catch (e) { noData(e.message); }
   }
 
+  async function loadBacktestSymbols() {
+    var label = selectedLabel(), sel = $('bt-sym');
+    if (!sel) return;
+    if (!label) { sel.innerHTML = '<option value="">Select an account first</option>'; return; }
+    sel.disabled = true;
+    sel.innerHTML = '<option value="">Loading available symbols…</option>';
+    try {
+      var data = await call('/api/accounts/' + encodeURIComponent(label) + '/instruments');
+      var symbols = Array.isArray(data.symbols) ? data.symbols : [];
+      var previous = sel.getAttribute('data-selected-symbol') || sel.value || 'EURUSD';
+      sel.innerHTML = '';
+      if (!symbols.length) {
+        sel.appendChild(h('option', { value: '', text: data.error ? 'Could not load symbols' : 'No symbols available' }));
+        if (data.error) toast('Could not load backtest symbols: ' + data.error, 'err');
+        return;
+      }
+      symbols.forEach(function (symbol) { sel.appendChild(h('option', { value: symbol, text: symbol })); });
+      sel.value = symbols.indexOf(previous) >= 0 ? previous : (symbols.indexOf('EURUSD') >= 0 ? 'EURUSD' : symbols[0]);
+      sel.setAttribute('data-selected-symbol', sel.value);
+    } catch (e) {
+      sel.innerHTML = '<option value="">Could not load symbols</option>';
+      toast('Could not load backtest symbols: ' + e.message, 'err');
+    } finally { sel.disabled = false; }
+  }
+
   async function runBacktest(e) {
     if (e) e.preventDefault();
     var label = selectedLabel();
@@ -11350,6 +11377,9 @@ _PORTAL_JS = r"""(function () {
     loadChart();
   });
   $('ch-tf') && $('ch-tf').addEventListener('change', loadChart);
+  $('bt-sym') && $('bt-sym').addEventListener('change', function () {
+    $('bt-sym').setAttribute('data-selected-symbol', $('bt-sym').value);
+  });
   $('form-backtest') && $('form-backtest').addEventListener('submit', runBacktest);
   $('btn-news') && $('btn-news').addEventListener('click', loadNews);
 
@@ -11817,7 +11847,7 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
     <div class="panel">
       <div class="acct-head"><div><h2>Backtesting</h2><p class="muted">Historical replay using the selected account&apos;s broker data.</p></div><button class="btn sm ghost" type="button" data-open-sec="settings">Backtest &amp; strategy settings</button></div>
       <form id="form-backtest" class="fgrid" novalidate>
-        <div class="f"><label for="bt-sym">Symbol</label><input id="bt-sym" value="EURUSD" maxlength="20"></div>
+        <div class="f"><label for="bt-sym">Select symbol</label><select id="bt-sym" aria-label="Select a trading symbol for backtesting"><option value="">Select an account first</option></select></div>
         <div class="f"><label for="bt-strategy">Strategy</label>
           <select id="bt-strategy"><option value="scalp">Scalp (M5)</option><option value="scalp_money">Scalp Money (M5)</option><option value="day">Day (H1)</option><option value="swing">Swing (H4)</option></select>
         </div>
