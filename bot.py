@@ -10697,16 +10697,24 @@ _PORTAL_JS = r"""(function () {
 
   function applyPerformance(perf) {
     if (!perf) return;
-    var realized = perf.realized_pnl != null ? perf.realized_pnl : perf.total_pnl;
+    // Accept both the current nested verified-statistics shape and the flat API fields.
+    var verified = perf.verified || {};
+    var realized = perf.realized_pnl != null ? perf.realized_pnl :
+      (perf.total_pnl != null ? perf.total_pnl : verified.net_pnl);
+    var winRate = perf.win_rate != null ? perf.win_rate :
+      (perf.win_rate_pct != null ? perf.win_rate_pct : verified.win_rate_pct);
+    var trades = perf.trades != null ? perf.trades :
+      (perf.trade_count != null ? perf.trade_count : verified.trades);
+    var factor = perf.profit_factor != null ? perf.profit_factor : verified.profit_factor;
     var el = $('pf-realized');
-    el.textContent = realized != null ? fmt(realized) : '—';
-    el.className = 'v ' + pnlClass(realized);
-    if (perf.win_rate != null) $('pf-winrate').textContent = (Number(perf.win_rate) <= 1 ? (Number(perf.win_rate) * 100).toFixed(1) : Number(perf.win_rate).toFixed(1)) + '%';
-    else $('pf-winrate').textContent = '—';
-    $('pf-trades').textContent = perf.trades != null ? String(perf.trades) : (perf.trade_count != null ? String(perf.trade_count) : '—');
-    $('pf-factor').textContent = perf.profit_factor != null ? fmt(perf.profit_factor, 2) : '—';
-    if (Array.isArray(perf.equity_curve) && perf.equity_curve.length) drawEquity(perf.equity_curve);
-    else if (Array.isArray(perf.equity) && perf.equity.length) drawEquity(perf.equity);
+    if (el) { el.textContent = realized != null ? fmt(realized) : '—'; el.className = 'v ' + pnlClass(realized); }
+    if ($('pf-winrate')) $('pf-winrate').textContent = winRate != null ?
+      (Number(winRate) <= 1 ? (Number(winRate) * 100).toFixed(1) : Number(winRate).toFixed(1)) + '%' : '—';
+    if ($('pf-trades')) $('pf-trades').textContent = trades != null ? String(trades) : '—';
+    if ($('pf-factor')) $('pf-factor').textContent = factor != null ? fmt(factor, 2) : '—';
+    var curve = Array.isArray(perf.equity_curve) ? perf.equity_curve :
+      (Array.isArray(perf.equity) ? perf.equity : []);
+    drawEquity(curve);
   }
 
   function applyLearning(learn) {
@@ -10952,26 +10960,33 @@ _PORTAL_JS = r"""(function () {
   function drawEquity(curve) {
     var canvas = $('equity-chart');
     var empty = $('equity-empty');
-    if (!canvas || !curve || curve.length < 2) {
-      if (empty) empty.classList.remove('hidden');
+    if (!canvas) return;
+    var ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    var vals = (Array.isArray(curve) ? curve : []).map(function (p) {
+      return typeof p === 'number' ? p : Number(p && (p.equity != null ? p.equity : p.v != null ? p.v : p));
+    }).filter(function (v) { return isFinite(v) && v > 0; });
+    var w = canvas.width || 800, h = canvas.height || 200;
+    ctx.clearRect(0, 0, w, h);
+    if (!vals.length) {
+      if (empty) { empty.textContent = 'No recorded account equity history yet. The curve will appear after the account supervisor records equity.'; empty.classList.remove('hidden'); }
       return;
     }
     if (empty) empty.classList.add('hidden');
-    var ctx = canvas.getContext('2d');
-    var w = canvas.width, h = canvas.height;
-    ctx.clearRect(0, 0, w, h);
-    var vals = curve.map(function (p) { return typeof p === 'number' ? p : Number(p.equity != null ? p.equity : p.v != null ? p.v : p); }).filter(isFinite);
-    if (vals.length < 2) { if (empty) empty.classList.remove('hidden'); return; }
     var min = Math.min.apply(null, vals), max = Math.max.apply(null, vals);
-    if (min === max) { min -= 1; max += 1; }
+    if (min === max) { var pad = Math.max(Math.abs(min) * 0.001, 0.01); min -= pad; max += pad; }
     ctx.strokeStyle = 'rgba(25,230,140,.85)';
     ctx.lineWidth = 2;
     ctx.beginPath();
     vals.forEach(function (v, i) {
-      var x = (i / (vals.length - 1)) * (w - 8) + 4;
-      var y = h - 4 - ((v - min) / (max - min)) * (h - 8);
+      var x = vals.length === 1 ? w / 2 : (i / (vals.length - 1)) * (w - 16) + 8;
+      var y = h - 8 - ((v - min) / (max - min)) * (h - 16);
       if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
     });
+    if (vals.length === 1) {
+      var onlyY = h - 8 - ((vals[0] - min) / (max - min)) * (h - 16);
+      ctx.lineTo(w / 2 + 1, onlyY);
+    }
     ctx.stroke();
   }
 
