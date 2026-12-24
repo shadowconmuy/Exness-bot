@@ -29,6 +29,7 @@ Mandatory risk limits (DEMO and REAL alike, enforced by RiskManager, not configu
   There is no account-wide open-position ceiling; strategies are independent under those caps.
 """
 import os, json, time, hashlib, hmac, base64, secrets, smtplib, threading, math, copy
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import sys, subprocess, importlib.util, re, asyncio, ssl
 from pathlib import Path
 from contextlib import asynccontextmanager
@@ -4269,40 +4270,46 @@ def rank_tradable(c, insts, scan=10, offset=0, return_meta=False):
         rotated = supported[start:] + supported[:start]
     else:
         start, rotated = 0, []
-    batch = rotated[:max(1, min(int(scan), 10))]
+    batch = rotated[:max(1, min(int(scan), 20))]
     rejected = {"candles": 0, "quote": 0, "data": 0}
     out = []
-    for index, symbol in enumerate(batch, 1):
+
+    def _score_scan_symbol(index_symbol):
+        index, symbol = index_symbol
         try:
-            print(f"[scalp scan] {index}/{len(batch)} checking {symbol}: candles")
             h1 = cached(c, symbol, "H1", 30)
             if len(h1) < 15:
-                rejected["candles"] += 1
-                continue
+                return None, "candles", symbol, "insufficient candles"
             close = float(h1[-1]["close"])
             volatility = atr(h1, 14)
             if not math.isfinite(close) or close <= 0 or not math.isfinite(volatility) or volatility <= 0:
-                rejected["data"] += 1
-                continue
-            print(f"[scalp scan] {index}/{len(batch)} checking {symbol}: live quote")
+                return None, "data", symbol, "invalid candle/ATR data"
             tick = c.get_tick(symbol, timeout=3)
             bid, ask = float(tick.get("bid", 0)), float(tick.get("ask", 0))
             if not math.isfinite(bid) or not math.isfinite(ask) or bid <= 0 or ask <= bid:
-                rejected["quote"] += 1
-                continue
+                return None, "quote", symbol, "invalid live quote"
             spread_pct = ((ask - bid) / ((ask + bid) / 2)) * 100
             atr_pct = (volatility / close) * 100
-            # Spread is measured for ranking/learning, but it is not a hard
-            # signal-discovery gate. A valid quote remains eligible even when
-            # the quoted spread exceeds the current ATR estimate.
             net = atr_pct - spread_pct
-            if math.isfinite(net):
-                out.append({"symbol": symbol, "net": net, "atr_pct": atr_pct, "spread_pct": spread_pct})
-            else:
-                rejected["data"] += 1
+            if not math.isfinite(net):
+                return None, "data", symbol, "non-finite ranking score"
+            return {"symbol": symbol, "net": net, "atr_pct": atr_pct, "spread_pct": spread_pct}, None, symbol, ""
         except Exception as exc:
-            rejected["data"] += 1
-            print(f"[scalp scan] {symbol} rejected: {_safe_err(exc)}")
+            return None, "data", symbol, _safe_err(exc)
+
+    # Bounded parallel requests avoid waiting for each symbol's candle and
+    # quote calls serially while keeping broker/API pressure controlled.
+    workers = min(6, len(batch)) if batch else 1
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="scanner") as pool:
+        futures = [pool.submit(_score_scan_symbol, (i, symbol))
+                   for i, symbol in enumerate(batch, 1)]
+        for future in as_completed(futures):
+            row, rejected_kind, symbol, error = future.result()
+            if row is not None:
+                out.append(row)
+            elif rejected_kind:
+                rejected[rejected_kind] += 1
+                print(f"[scalp scan] {symbol} rejected: {error}")
 
     out.sort(key=lambda item: item["net"], reverse=True)
     end = min(total, start + len(batch))
@@ -9276,21 +9283,42 @@ async def multi_close_all_positions(account_label: str, request: Request, r: Mul
     return {"ok": len(failed) == 0, "closed": len(closed), "failed": len(failed),
             "closed_ids": closed, "failures": failed, "account_label": label}
 
+# Per-user/account scanner cache and rotation keep dashboard refreshes quick
+_MULTI_SCANNER_CACHE = {}
+_MULTI_SCANNER_OFFSETS = {}
+_MULTI_SCANNER_CACHE_LOCK = threading.Lock()
+
 @app.get("/api/accounts/{account_label}/scanner")
 async def multi_scanner(account_label: str, request: Request):
-    """Market scanner using the selected account's Exness connection."""
+    """Fast, account-isolated scanner using bounded parallel market-data requests."""
     user, label, meta = _owned_account(request, account_label)
+    cache_key = (str(user["id"]), str(label))
+    now = time.time()
+    with _MULTI_SCANNER_CACHE_LOCK:
+        cached_result = _MULTI_SCANNER_CACHE.get(cache_key)
+        if cached_result and now - cached_result[0] < 20:
+            result = dict(cached_result[1])
+            result["cached"] = True
+            return result
+        offset = _MULTI_SCANNER_OFFSETS.get(cache_key, 0)
     try:
         runtime = _MULTI_RUNTIMES.get(user["id"], label)
         c = runtime.client
         instruments = c.get_instruments()
-        ranked, scan_meta = rank_tradable(c, instruments, scan=10, offset=0, return_meta=True)
+        ranked, scan_meta = rank_tradable(c, instruments, scan=20, offset=offset, return_meta=True)
+        eligible = int(scan_meta.get("eligible") or 0)
+        checked = int(scan_meta.get("checked") or 0)
         out = [{"symbol": r["symbol"], "net": round(r["net"], 2)} for r in ranked]
-        res = {"ranking": out[:10], "scanned_batch": scan_meta.get("checked"),
-               "eligible_instruments": scan_meta.get("eligible"),
-               "rejected": scan_meta.get("rejected"), "account_label": label}
+        res = {"ranking": out[:10], "scanned_batch": checked,
+               "eligible_instruments": eligible,
+               "next_offset": (offset + max(1, checked)) % max(1, eligible),
+               "rejected": scan_meta.get("rejected"), "account_label": label,
+               "cached": False}
         if not out:
             res["message"] = "No markets passed candle, quote and volatility checks in this batch."
+        with _MULTI_SCANNER_CACHE_LOCK:
+            _MULTI_SCANNER_OFFSETS[cache_key] = res["next_offset"]
+            _MULTI_SCANNER_CACHE[cache_key] = (time.time(), dict(res))
         return res
     except HTTPException:
         raise
@@ -9313,9 +9341,13 @@ async def multi_account_instruments(account_label: str, request: Request):
     except Exception as exc:
         return {"symbols": [], "error": _redact_diagnostic_text(exc), "account_label": label}
 
+# Short-lived chart cache is isolated by user/account/symbol/timeframe.
+_MULTI_CHART_CACHE = {}
+_MULTI_CHART_CACHE_LOCK = threading.Lock()
+
 @app.get("/api/accounts/{account_label}/candles/{sym}")
 async def multi_candles(account_label: str, sym: str, request: Request, timeframe: str = "H1", count: int = 100):
-    """Price candles for charts, scoped to the selected account's broker connection."""
+    """Cached price candles for charts, scoped to the selected account's broker connection."""
     user, label, meta = _owned_account(request, account_label)
     symbol = str(sym or "").strip().upper()
     if not _sym_ok(symbol):
@@ -9327,6 +9359,14 @@ async def multi_candles(account_label: str, sym: str, request: Request, timefram
         n = max(20, min(int(count or 100), 500))
     except (TypeError, ValueError):
         n = 100
+    cache_key = (str(user["id"]), str(label), symbol, tf, n)
+    now = time.time()
+    with _MULTI_CHART_CACHE_LOCK:
+        cached_chart = _MULTI_CHART_CACHE.get(cache_key)
+        if cached_chart and now - cached_chart[0] < 15:
+            result = dict(cached_chart[1])
+            result["cached"] = True
+            return result
     try:
         runtime = _MULTI_RUNTIMES.get(user["id"], label)
         raw = runtime.client.get_candles(symbol, tf, n + 2, closed_only=True)
@@ -9341,7 +9381,11 @@ async def multi_candles(account_label: str, sym: str, request: Request, timefram
             if "time" in item:
                 row["time"] = item["time"]
             candles.append(row)
-        return {"candles": candles[-n:], "symbol": symbol, "timeframe": tf, "account_label": label}
+        result = {"candles": candles[-n:], "symbol": symbol, "timeframe": tf,
+                  "account_label": label, "cached": False}
+        with _MULTI_CHART_CACHE_LOCK:
+            _MULTI_CHART_CACHE[cache_key] = (time.time(), dict(result))
+        return result
     except HTTPException:
         raise
     except Exception as exc:
