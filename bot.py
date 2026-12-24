@@ -6943,6 +6943,9 @@ def demo_execution_ready():
 
 class EngineStartRefused(RuntimeError):
     """A safety check refused to start (or continue) the engine."""
+    def __init__(self, message, *, transient=False):
+        super().__init__(message)
+        self.transient = bool(transient)
 
 @dataclass
 class BrokerVerification:
@@ -7169,7 +7172,7 @@ class AccountEngine:
         meta = self.db.get_broker_account_meta(self.user_id, self.account_label)
         check = verify_broker_account(self.client, meta)
         if not check.ok:
-            raise EngineStartRefused(check.reason)
+            raise EngineStartRefused(check.reason, transient=check.transient)
         with self.lock:
             active = self.state.setdefault("strategy_running", {name: False for name in allowed})
             if strategy is None:
@@ -9097,7 +9100,11 @@ async def multi_strategy_start(account_label: str, strategy: str, request: Reque
         runtime.state.setdefault("strategy_status", {}).setdefault(name, {})["control_state"] = "running"
         return {"ok": True, "running": True, "strategy": name,
                 "strategy_running": dict(runtime.state.get("strategy_running") or {})}
-    except EngineStartRefused as exc: raise HTTPException(403, str(exc))
+    except EngineStartRefused as exc:
+        if exc.transient:
+            retry_after = _multi_snapshot_retry_after(runtime.client)
+            raise HTTPException(503, str(exc), headers={"Retry-After": str(retry_after)})
+        raise HTTPException(403, str(exc))
     except Exception as exc: raise HTTPException(400, "Could not start strategy: " + _redact_diagnostic_text(exc))
 
 @app.post("/api/accounts/{account_label}/strategies/{strategy}/stop")
