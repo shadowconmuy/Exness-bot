@@ -7369,11 +7369,17 @@ class AccountEngine:
                 if self._stop.is_set() or not self.state.get("strategy_running", {}).get(strategy_name):
                     return
                 status = self.state.setdefault("strategy_status", {}).setdefault(strategy_name, {})
-                status.update(running=True, last_scan_at=int(self._clock()), last_error="")
+                status.update(running=True, last_scan_at=int(self._clock()), scan_completed_at=None,
+                              scan_stage="starting", eligible_symbols=0, candidate_symbols=0,
+                              signals_found=0, entry_attempts=0, last_entry_rejection=None, last_error="")
                 try:
                     self._scan_and_enter(positions, equity, start, today, check, strategy=strategy_name)
+                    status["scan_stage"] = "completed"
+                    status["scan_completed_at"] = int(self._clock())
                 except Exception as exc:
                     status["last_error"] = _redact_diagnostic_text(f"{type(exc).__name__}: {exc}")
+                    status["scan_stage"] = "error"
+                    status["scan_completed_at"] = int(self._clock())
                     self.state["last_error"] = status["last_error"]
             with ThreadPoolExecutor(max_workers=min(4, len(active_names)),
                                     thread_name_prefix=f"strategy-{self.user_id}-{self.account_label}") as pool:
@@ -7664,8 +7670,12 @@ class AccountEngine:
         mode = settings["mode"]
         if not self.state.get("strategy_running", {}).get(mode, False):
             return
+        status = self.state.setdefault("strategy_status", {}).setdefault(mode, {})
+        status["scan_stage"] = "discovering_markets"
         instruments = _with_retry(self.client.get_instruments, sleep=self._sleep, stop=self._stop)
         symbols = discover_tradable_symbols(self.client, instruments)
+        status["eligible_symbols"] = len(symbols)
+        status["scan_stage"] = "checking_strategy_gate"
         held = {str(p.get("symbol", "")).upper() for p in positions if not p.get("pending_close")}
         allowed, reason, detail = _al_strategy_gate(self.learning, mode)
         if self._gate_state.get(mode) != allowed:
@@ -7674,7 +7684,10 @@ class AccountEngine:
                                              mode, None, {"reason": reason, **{k: v for k, v in detail.items() if k in ("status", "sample")}})
         if not allowed:
             self.state["last_learning_guard"] = reason
+            status["scan_stage"] = "learning_gate_blocked"
+            status["scan_block_reason"] = reason
             return
+        status.pop("scan_block_reason", None)
         signals = []
         def safely(fn, *args):
             try:
@@ -7747,9 +7760,15 @@ class AccountEngine:
         elif mode == "day":
             wl = [x for x in settings["whitelist"] if x in symbols]
             signals = [x for x in (safely(day_sigs, self.client, wl) or []) if x["symbol"] not in held]
+        status["signals_found"] = len(signals)
+        status["scan_stage"] = "evaluating_signals" if signals else "no_signal"
+        status["candidate_symbols"] = (len(universe) if mode == "scalp" else
+                                       len(pool) if mode == "scalp_money" else
+                                       len(swing_symbols) if mode == "swing" else len(wl))
         for sig in signals:
             if self._stop.is_set() or not self.state.get("strategy_running", {}).get(mode, False):
                 break
+            status["entry_attempts"] = int(status.get("entry_attempts", 0) or 0) + 1
             positions = self.db.list_positions(self.user_id, self.account_label)
             strategy_open = [p for p in positions if not p.get("pending_close")
                               and str(p.get("strategy", "scalp")).lower() == mode]
@@ -7758,6 +7777,7 @@ class AccountEngine:
             outcome = self._try_open(sig, settings, equity, start, today)
             if outcome:
                 self.state["last_entry_rejection"] = outcome
+                status["last_entry_rejection"] = outcome
 
     # ---------------- entry validation and execution ----------------
     def _validate_signal(self, sig):
