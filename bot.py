@@ -134,24 +134,6 @@ except ImportError:
         def add_middleware(self, *a, **k): pass
         def exception_handler(self, _exc): return lambda fn: fn
 
-# ---------- EMBEDDED ORDER-RISK ALLOCATION ----------
-# Compatibility helper: order sizing is bounded only by open-risk ceilings.
-def allocate_order_risk(*, configured_risk: float, existing_open_risk: float,
-                        max_combined_risk: float) -> float:
-    """Return the remaining combined-risk allocation; fail closed on invalid inputs."""
-    try:
-        configured, existing, ceiling = (
-            float(configured_risk), float(existing_open_risk), float(max_combined_risk)
-        )
-    except (TypeError, ValueError, OverflowError):
-        return 0.0
-    if not all(math.isfinite(x) for x in (configured, existing, ceiling)):
-        return 0.0
-    if configured <= 0 or existing < 0 or ceiling <= 0:
-        return 0.0
-    allocation = min(configured, max(0.0, ceiling - existing))
-    return allocation if math.isfinite(allocation) and allocation > 0 else 0.0
-
 # ---------- EMBEDDED ADAPTIVE LEARNING ENGINE ----------
 # Self-contained in bot.py: no runtime import of adaptive_learning.py is required.
 from collections import defaultdict, deque
@@ -586,8 +568,6 @@ SESSION_SECRET = _persisted_secret()
 HARD_MAX_RISK_PER_TRADE = 0.10        # 10% maximum configured risk per trade
 HARD_MAX_OPEN_POSITIONS = 10          # per strategy (not an account-wide total)
 HARD_MAX_DAILY_LOSS_LIMIT = 0.20    # Maximum configurable daily loss per strategy
-HARD_DAILY_LOSS_LIMIT = HARD_MAX_DAILY_LOSS_LIMIT  # Legacy status compatibility only
-HARD_MAX_COMBINED_OPEN_RISK = float("inf")  # Legacy compatibility; no combined-risk ceiling
 
 def _fin(value, default=None):
     try:
@@ -700,7 +680,7 @@ class RiskManager:
 
     @classmethod
     def approve_entry(cls, *, equity, day_start_equity, positions, requested_risk,
-                      max_positions=HARD_MAX_OPEN_POSITIONS, max_combined=None,
+                      max_positions=HARD_MAX_OPEN_POSITIONS,
                       daily_limit=HARD_MAX_DAILY_LOSS_LIMIT, daily_halted=False, emergency_stopped=False,
                       strategy=None, strategy_daily_loss_fraction=None):
         """Decide whether a new position may open and how much risk it may carry.
