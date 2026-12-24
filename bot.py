@@ -271,8 +271,21 @@ def _al_strategy_gate(src, strategy):
     name = str(strategy or "").lower()
     if name not in _al_STRATEGIES:
         return True, "", {}
+    # Only this strategy's history is needed for its gate decision. Loading
+    # all four strategies here multiplied SQLite reads by four for every worker
+    # and serialized otherwise-independent strategy scans behind _al_LOCK.
     with _al_LOCK:
-        rows = sorted((r for r in _al_state(src)[name] if r["r_multiple"] is not None), key=lambda r: r["time"])
+        if isinstance(src, LearningScope):
+            raw_rows = app_database.list_learning_outcomes(
+                src.user_id, src.learning_label, name, limit=_al_MAX_STORED
+            )
+        else:
+            raw_rows = _al_state_file(src).get(name, [])
+        rows = sorted(
+            (r for r in (_al_clean(item) for item in raw_rows)
+             if r and r["r_multiple"] is not None),
+            key=lambda r: r["time"]
+        )
     n = len(rows)
     if n < 50:
         return True, "", {"status": "COLLECTING", "sample": n, "minimum": 50}
@@ -7772,7 +7785,12 @@ class AccountEngine:
         status["discovery_complete"] = self._discovery_complete
         status["scan_stage"] = "checking_strategy_gate"
         held = {str(p.get("symbol", "")).upper() for p in positions if not p.get("pending_close")}
+        gate_started = time.monotonic()
+        status["gate_check_started_at"] = int(self._clock())
         allowed, reason, detail = _al_strategy_gate(self.learning, mode)
+        status["gate_check_completed_at"] = int(self._clock())
+        status["gate_check_duration_ms"] = round((time.monotonic() - gate_started) * 1000, 1)
+        status["learning_gate_status"] = str((detail or {}).get("status", "UNKNOWN"))
         if self._gate_state.get(mode) != allowed:
             self._gate_state[mode] = allowed
             self.db.record_learning_decision(self.user_id, self.learning.learning_label, "strategy_gate_allow" if allowed else "strategy_gate_pause",
@@ -7783,6 +7801,7 @@ class AccountEngine:
             status["scan_block_reason"] = reason
             return
         status.pop("scan_block_reason", None)
+        status["scan_stage"] = "evaluating_signals"
         signals = []
         def safely(fn, *args):
             try:
@@ -8054,7 +8073,17 @@ class AccountEngine:
         except Exception as exc:
             return self._reject(sig, "sizing failed: " + _redact_diagnostic_text(exc))
         if not math.isfinite(float(lots)) or lots <= 0:
-            self.state["last_sizing_rejection"] = {"symbol": symbol, "required_equity_usd": sizing.get("required_equity")}
+            self.state["last_sizing_rejection"] = {
+                "symbol": symbol,
+                "required_equity_usd": round(float(sizing.get("required_equity", 0.0) or 0.0), 4),
+                "configured_risk_pct": round(float(risk) * 100.0, 4),
+                "risk_budget_usd": round(float(sizing.get("risk_budget", 0.0) or 0.0), 4),
+                "minimum_volume": float(sizing.get("minimum_volume", 0.0) or 0.0),
+                "minimum_trade_risk_usd": round(float(sizing.get("minimum_trade_risk", 0.0) or 0.0), 4),
+                "loss_per_lot_usd": round(float(sizing.get("loss_per_lot", 0.0) or 0.0), 4),
+                "stop_distance": float(sizing.get("stop_distance", 0.0) or 0.0),
+                "reason": "broker minimum volume would exceed this strategy's configured risk budget",
+            }
             return self._reject(sig, "broker minimum volume exceeds the allowed risk budget")
         actual_risk_usd = float(sizing.get("estimated_trade_risk", lots * sizing["loss_per_lot"]))
         if actual_risk_usd > HARD_MAX_RISK_PER_TRADE * equity + 1e-9 or actual_risk_usd > risk * equity * (1 + 1e-9):
