@@ -8951,20 +8951,53 @@ async def multi_delete_account(account_label: str, request: Request):
     app_database.delete_broker_credentials(user["id"], label)
     return {"ok": True}
 
+# Last-known dashboard snapshots are isolated by authenticated user and account label.
+# They are display-only fallbacks; they are never consumed by trading or risk calculations.
+_MULTI_SNAPSHOT_CACHE = {}
+_MULTI_SNAPSHOT_CACHE_LOCK = threading.Lock()
+_MULTI_SNAPSHOT_MAX_STALE_SECONDS = 900
+
+def _multi_snapshot_retry_after(client):
+    try:
+        return max(1, min(1800, int(math.ceil(float(client._gate.retry_until[0]) - time.time()))))
+    except Exception:
+        return 30
+
+def _multi_snapshot_stale(user_id, label, retry_after):
+    key = (int(user_id), str(label))
+    with _MULTI_SNAPSHOT_CACHE_LOCK:
+        cached = _MULTI_SNAPSHOT_CACHE.get(key)
+        if not cached:
+            return None
+        age = max(0, int(time.time() - cached["saved_at"]))
+        if age > _MULTI_SNAPSHOT_MAX_STALE_SECONDS:
+            _MULTI_SNAPSHOT_CACHE.pop(key, None)
+            return None
+        payload = copy.deepcopy(cached["payload"])
+    payload.update({"data_stale": True, "stale_age_seconds": age,
+                    "retry_after_seconds": max(1, int(retry_after)),
+                    "broker_status": "temporarily_rate_limited"})
+    return payload
+
 @app.get("/api/accounts/{account_label}/snapshot")
 async def multi_snapshot(account_label: str, request: Request):
     user, label, meta = _owned_account(request, account_label)
+    cache_key = (int(user["id"]), str(label))
+    runtime = None
     try:
         runtime = _MULTI_RUNTIMES.get(user["id"], label)
         # Dashboard polling is read-only: reuse the 120-second account-details cache.
         # Engine start/supervisor authorization checks continue to request fresh broker data.
         check = verify_broker_account(runtime.client, meta, for_execution=False, fresh=False)
         if not check.ok:
-            raise HTTPException(503 if check.transient else 403, check.reason)
-        try:
-            snap = runtime.client.get_trading_snapshot()
-        except BrokerTransientError as exc:
-            raise HTTPException(503, "Exness data temporarily unavailable: " + _redact_diagnostic_text(exc))
+            if check.transient:
+                retry_after = _multi_snapshot_retry_after(runtime.client)
+                stale = _multi_snapshot_stale(user["id"], label, retry_after)
+                if stale is not None:
+                    return stale
+                raise HTTPException(503, check.reason, headers={"Retry-After": str(retry_after)})
+            raise HTTPException(403, check.reason)
+        snap = runtime.client.get_trading_snapshot()
         account_state = snap.get("account_state") if isinstance(snap.get("account_state"), dict) else {}
         account_settings = check.account.get("settings") if isinstance(check.account.get("settings"), dict) else {}
         currency = str(check.account.get("currency") or check.account.get("account_currency")
@@ -8979,22 +9012,36 @@ async def multi_snapshot(account_label: str, request: Request):
         if equity_native is None or equity_native <= 0:
             raise RuntimeError("Broker snapshot did not provide valid equity")
         cent_account = is_cent_account(currency, check.account.get("account_type") or check.account.get("type"))
-        return {"account_label": label, "account_mode": check.mode,
-                "live_trading_enabled": bool(meta.get("live_trading_enabled") and meta.get("live_confirmed_at")),
-                "account_type": check.account.get("account_type") or check.account.get("type"),
-                "is_cent_account": cent_account,
-                "account_sizing_profile": "EXNESS_CENT" if cent_account else "STANDARD",
-                "account": account_state, "account_currency": currency,
-                "account_currency_to_usd": fx_to_usd,
-                "equity": equity_native, "equity_native": equity_native,
-                "balance_native": balance_native, "used_margin_native": margin_native,
-                "equity_usd": equity_native * fx_to_usd,
-                "balance_usd": balance_native * fx_to_usd if balance_native is not None else None,
-                "used_margin_usd": margin_native * fx_to_usd if margin_native is not None else None,
-                "equity_source": "Exness trading snapshot account_state",
-                "engine": _public_state(runtime.state), "positions": runtime.state.get("positions", [])}
-    except HTTPException: raise
-    except Exception as exc: raise HTTPException(502, "Account snapshot failed: " + _redact_diagnostic_text(exc))
+        payload = {"account_label": label, "account_mode": check.mode,
+                   "live_trading_enabled": bool(meta.get("live_trading_enabled") and meta.get("live_confirmed_at")),
+                   "account_type": check.account.get("account_type") or check.account.get("type"),
+                   "is_cent_account": cent_account,
+                   "account_sizing_profile": "EXNESS_CENT" if cent_account else "STANDARD",
+                   "account": account_state, "account_currency": currency,
+                   "account_currency_to_usd": fx_to_usd,
+                   "equity": equity_native, "equity_native": equity_native,
+                   "balance_native": balance_native, "used_margin_native": margin_native,
+                   "equity_usd": equity_native * fx_to_usd,
+                   "balance_usd": balance_native * fx_to_usd if balance_native is not None else None,
+                   "used_margin_usd": margin_native * fx_to_usd if margin_native is not None else None,
+                   "equity_source": "Exness trading snapshot account_state",
+                   "engine": _public_state(runtime.state), "positions": runtime.state.get("positions", []),
+                   "data_stale": False, "stale_age_seconds": 0, "retry_after_seconds": 0,
+                   "broker_status": "connected"}
+        with _MULTI_SNAPSHOT_CACHE_LOCK:
+            _MULTI_SNAPSHOT_CACHE[cache_key] = {"saved_at": time.time(), "payload": copy.deepcopy(payload)}
+        return payload
+    except HTTPException:
+        raise
+    except BrokerTransientError as exc:
+        retry_after = _multi_snapshot_retry_after(runtime.client) if runtime is not None else 30
+        stale = _multi_snapshot_stale(user["id"], label, retry_after)
+        if stale is not None:
+            return stale
+        raise HTTPException(503, "Exness data temporarily unavailable: " + _redact_diagnostic_text(exc),
+                            headers={"Retry-After": str(retry_after)})
+    except Exception as exc:
+        raise HTTPException(502, "Account snapshot failed: " + _redact_diagnostic_text(exc))
 
 def _public_state(state):
     return {k: v for k, v in dict(state).items() if k not in ("critical_untracked_position",) or v}
@@ -10286,7 +10333,9 @@ _PORTAL_JS = r"""(function () {
     if (!res.ok) {
       var d = data && data.detail;
       var err = new Error(typeof d === 'string' ? d : (d && d.message) || 'Request failed (' + res.status + ')');
-      err.status = res.status; err.data = d; throw err;
+      err.status = res.status; err.data = d;
+      err.retryAfter = Number(res.headers.get('Retry-After')) || 0;
+      throw err;
     }
     return data;
   }
@@ -10332,6 +10381,9 @@ _PORTAL_JS = r"""(function () {
     flags: {},
     selected: load('exb_active_account') || '',
     snap: null,
+    snapshotPromise: null,
+    snapshotAccount: '',
+    snapshotRetryAt: 0,
     data: null,
     settings: null,
     profileMode: "scalp",
@@ -10531,8 +10583,44 @@ _PORTAL_JS = r"""(function () {
     // Start market-data refresh independently from account statistics and learning.
     if (S.section === 'overview') renderUserScanner();
     var base = '/api/accounts/' + encodeURIComponent(label);
+    var snapshotJob = Promise.resolve();
+    if (S.snapshotAccount === label && S.snapshotPromise) {
+      // Share the in-flight request across navigation, manual refresh and polling.
+      snapshotJob = S.snapshotPromise;
+    } else if (S.snapshotAccount === label && Date.now() < S.snapshotRetryAt) {
+      // Respect Exness Retry-After instead of asking again on every 15-second poll.
+      snapshotJob = Promise.resolve();
+    } else {
+      S.snapshotAccount = label;
+      S.snapshotPromise = call(base + '/snapshot').then(function (snap) {
+        if (selectedLabel() !== label) return;
+        S.snap = snap;
+        applySnapshot(snap);
+        if (snap.data_stale) {
+          var wait = Math.max(1, Number(snap.retry_after_seconds) || 30);
+          S.snapshotRetryAt = Date.now() + wait * 1000;
+          banner('Exness is temporarily rate-limiting account data. Showing the last successful snapshot (' +
+            Math.max(0, Number(snap.stale_age_seconds) || 0) + 's old); retrying in ' + wait + 's.', 'warn');
+        } else {
+          S.snapshotRetryAt = 0;
+          if ($('banner').textContent.indexOf('Exness is temporarily rate-limiting account data.') === 0) banner('');
+        }
+      }).catch(function (e) {
+        if (selectedLabel() !== label) return;
+        if (e.status === 503) {
+          var wait = Math.max(15, Number(e.retryAfter) || 30);
+          S.snapshotRetryAt = Date.now() + wait * 1000;
+          banner('Exness account data is temporarily unavailable. Retrying in ' + wait + 's; other dashboard data can still refresh.', 'warn');
+        } else {
+          banner(e.message, 'err');
+        }
+      }).finally(function () {
+        if (S.snapshotAccount === label) S.snapshotPromise = null;
+      });
+      snapshotJob = S.snapshotPromise;
+    }
     var jobs = [
-      call(base + '/snapshot').then(function (snap) { if (selectedLabel() === label) { S.snap = snap; applySnapshot(snap); } }).catch(function (e) { if (selectedLabel() === label) banner(e.message, 'err'); }),
+      snapshotJob,
       call(base + '/data').then(function (data) { if (selectedLabel() === label) { S.data = data; applyAccountData(data); } }).catch(function () {}),
       call(base + '/performance').then(function (perf) { if (selectedLabel() === label) applyPerformance(perf); }).catch(function () {}),
       call(base + '/learning').then(function (learn) { if (selectedLabel() === label) { applyLearning(learn); renderLearningCentre(learn); } }).catch(function () {}),
