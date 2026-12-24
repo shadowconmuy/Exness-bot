@@ -227,6 +227,8 @@ class LearningScope:
         self.user_id = int(user_id)
         self.account_label = str(account_label)
         self.learning_label = "__user_shared_learning__"
+        # Idempotently import older per-account DEMO/REAL learning into this user's shared pool.
+        app_database.migrate_user_learning_outcomes_to_shared(self.user_id, self.learning_label)
 
 def _al_state(src):
     """Per-strategy outcomes from the user's shared DEMO+REAL learning namespace."""
@@ -7338,10 +7340,16 @@ class AccountEngine:
                        or state.get("currency") or "").strip().upper()
         if raw is None or raw <= 0 or not currency:
             raise BrokerError("Broker returned invalid equity or no account currency")
-        equity = raw * account_currency_to_usd(self.client, currency)
+        fx_to_usd = account_currency_to_usd(self.client, currency)
+        equity = raw * fx_to_usd
         if not math.isfinite(equity) or equity <= 0:
             raise BrokerError("Could not safely convert account equity to USD")
         self.state["account_currency"] = currency
+        self.state["equity_native"] = raw
+        self.state["equity_usd"] = equity
+        self.state["account_currency_to_usd"] = fx_to_usd
+        self.state["balance_native"] = _fin(state.get("balance"))
+        self.state["used_margin_native"] = _fin(state.get("used_margin"))
         return equity
 
     # ---------------- reconciliation ----------------
@@ -8857,10 +8865,30 @@ async def multi_snapshot(account_label: str, request: Request):
         if not check.ok:
             raise HTTPException(403, check.reason)
         snap = runtime.client.get_trading_snapshot()
+        account_state = snap.get("account_state") if isinstance(snap.get("account_state"), dict) else {}
+        account_settings = check.account.get("settings") if isinstance(check.account.get("settings"), dict) else {}
+        currency = str(check.account.get("currency") or check.account.get("account_currency")
+                       or account_state.get("currency") or account_state.get("account_currency")
+                       or account_settings.get("currency") or account_settings.get("account_currency") or "").upper()
+        if not currency:
+            raise RuntimeError("Broker snapshot did not provide the account currency")
+        fx_to_usd = account_currency_to_usd(runtime.client, currency)
+        equity_native = _fin(account_state.get("equity"))
+        balance_native = _fin(account_state.get("balance"))
+        margin_native = _fin(account_state.get("used_margin"))
+        if equity_native is None or equity_native <= 0:
+            raise RuntimeError("Broker snapshot did not provide valid equity")
         return {"account_label": label, "account_mode": check.mode,
                 "live_trading_enabled": bool(meta.get("live_trading_enabled") and meta.get("live_confirmed_at")),
-                "account": check.account.get("account_state", {}), "engine": _public_state(runtime.state),
-                "positions": runtime.state.get("positions", []), "equity": (snap.get("account_state") or {}).get("equity")}
+                "account": account_state, "account_currency": currency,
+                "account_currency_to_usd": fx_to_usd,
+                "equity": equity_native, "equity_native": equity_native,
+                "balance_native": balance_native, "used_margin_native": margin_native,
+                "equity_usd": equity_native * fx_to_usd,
+                "balance_usd": balance_native * fx_to_usd if balance_native is not None else None,
+                "used_margin_usd": margin_native * fx_to_usd if margin_native is not None else None,
+                "equity_source": "Exness trading snapshot account_state",
+                "engine": _public_state(runtime.state), "positions": runtime.state.get("positions", [])}
     except HTTPException: raise
     except Exception as exc: raise HTTPException(502, "Account snapshot failed: " + _redact_diagnostic_text(exc))
 
@@ -10376,16 +10404,23 @@ _PORTAL_JS = r"""(function () {
   function applySnapshot(snap) {
     if (!snap) return;
     var acct = snap.account || {};
-    var bal = acct.balance != null ? acct.balance : acct.Balance;
-    var eq = snap.equity != null ? snap.equity : (acct.equity != null ? acct.equity : acct.Equity);
+    var currency = String(snap.account_currency || acct.currency || acct.account_currency || '').toUpperCase();
+    var bal = snap.balance_native != null ? snap.balance_native : (acct.balance != null ? acct.balance : acct.Balance);
+    var eq = snap.equity_native != null ? snap.equity_native : (snap.equity != null ? snap.equity : (acct.equity != null ? acct.equity : acct.Equity));
+    var balUsd = snap.balance_usd, eqUsd = snap.equity_usd;
+    var currencySuffix = currency ? ' ' + currency : '';
+    var approxUsd = function (value) { return value != null && isFinite(Number(value)) ? ' (≈ ' + fmt(value) + ' USD)' : ''; };
+    var balLabel = $('st-balance-label'); if (balLabel) balLabel.textContent = 'Balance' + currencySuffix;
+    var eqLabel = $('st-equity-label'); if (eqLabel) eqLabel.textContent = 'Equity' + currencySuffix;
+    var flLabel = $('st-floating-label'); if (flLabel) flLabel.textContent = 'Floating P/L' + currencySuffix;
     var positions = snap.positions || [];
     var floating = 0;
     positions.forEach(function (p) {
       var pnl = Number(p.pnl != null ? p.pnl : p.unrealized_pnl);
       if (isFinite(pnl)) floating += pnl;
     });
-    $('st-balance').textContent = fmt(bal);
-    $('st-equity').textContent = fmt(eq);
+    $('st-balance').textContent = fmt(bal) + approxUsd(balUsd);
+    $('st-equity').textContent = fmt(eq) + approxUsd(eqUsd);
     var fl = $('st-floating');
     fl.textContent = fmt(floating);
     fl.className = 'v ' + pnlClass(floating);
@@ -11625,9 +11660,9 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
         </div>
       </div>
       <div class="grid4" id="ov-stats">
-        <div class="stat"><div class="k">Balance</div><div class="v" id="st-balance">—</div></div>
-        <div class="stat"><div class="k">Equity</div><div class="v" id="st-equity">—</div></div>
-        <div class="stat"><div class="k">Floating P&amp;L</div><div class="v" id="st-floating">—</div></div>
+        <div class="stat"><div class="k" id="st-balance-label">Balance</div><div class="v" id="st-balance">—</div></div>
+        <div class="stat"><div class="k" id="st-equity-label">Equity</div><div class="v" id="st-equity">—</div></div>
+        <div class="stat"><div class="k" id="st-floating-label">Floating P&amp;L</div><div class="v" id="st-floating">—</div></div>
         <div class="stat"><div class="k">Open positions</div><div class="v" id="st-poscount">—</div></div>
       </div>
     </div>
