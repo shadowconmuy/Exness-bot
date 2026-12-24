@@ -794,9 +794,17 @@ def strategy_day_loss_fraction(day_start_equity, positions, trades, strategy):
     if not key:
         return None
     realized = 0.0
+    today_utc = datetime.now(timezone.utc).date()
     for t in trades or []:
         if str(t.get("strategy", "")).strip().lower() != key:
             continue
+        stamp = _fin(t.get("time") or t.get("closed_at"))
+        if stamp is not None:
+            try:
+                if datetime.fromtimestamp(stamp, timezone.utc).date() != today_utc:
+                    continue
+            except (OverflowError, OSError, ValueError):
+                continue
         pnl = _fin(t.get("pnl") if t.get("pnl") is not None else t.get("realized_pnl"))
         if pnl is not None:
             realized += pnl
@@ -1357,11 +1365,12 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{ou
             <button type="button" class="btn btn-primary" id="save-risk-per-trade-btn" onclick="saveRiskPerTrade()" style="min-height:42px;padding:0 18px;white-space:nowrap;">SAVE RISK</button>
           </div>
           <div id="risk-per-trade-current" style="font-size:10px;color:#00D4AA;margin-bottom:12px;">CURRENT RISK: 1% PER TRADE</div>
-          <div id="combined-risk-control" style="display:flex;align-items:end;gap:8px;margin:10px 0 12px;flex-wrap:wrap;">
-            <label style="font-size:10px;color:#B8C2CC;flex:1;min-width:130px;">ACCOUNT COMBINED OPEN RISK (%)<input id="combined-open-risk-input" type="number" min="0.25" max="10" step="0.25" value="10" inputmode="decimal"></label>
-            <button type="button" class="btn btn-primary" onclick="saveCombinedOpenRisk()" style="min-height:42px;">SAVE COMBINED RISK</button>
+          <label for="daily-loss-limit-input" style="display:block;font-size:11px;color:#B8C2CC;margin:10px 0 7px;">STRATEGY DAILY LOSS LIMIT (0.1–20%)</label>
+          <div style="display:flex;align-items:center;gap:9px;margin-bottom:8px;">
+            <input id="daily-loss-limit-input" type="number" min="0.1" max="20" step="0.1" value="5" inputmode="decimal" aria-label="Strategy daily loss limit percentage" style="width:100px;min-height:42px;background:#101820;color:#fff;border:1px solid #526171;border-radius:8px;padding:8px;font-size:16px;">
+            <button type="button" class="btn btn-primary" onclick="saveDailyLossLimit()" style="min-height:42px;padding:0 18px;white-space:nowrap;">SAVE DAILY LIMIT</button>
           </div>
-          <div class="text-micro" id="combined-open-risk-current">Combined-risk ceiling applies to Scalp, Day and Swing. Scalp Money uses its own basket risk.</div>
+          <div id="daily-loss-current" class="text-micro">This strategy pauses new entries when its own daily loss limit is reached.</div>
           <div id="scalp-money-basket-settings" style="display:none;margin-top:10px;">
             <label style="font-size:10px;color:#B8C2CC;">BASKET TAKE-PROFIT R:R<input id="basket-tp-rr" type="number" min="0.5" max="3" step="0.1" value="1"></label>
             <button type="button" class="btn" onclick="saveBasketRR()" style="margin-top:8px;">SAVE BASKET R:R</button>
@@ -1589,11 +1598,14 @@ function updateUI(){
   if(basketRR&&document.activeElement!==basketRR)basketRR.value=Number(selectedRiskProfile.basket_tp_rr||1);
   const effectiveRiskPct=configuredRiskPct;
   const openRiskPct=((S&&S.positions)||[]).filter(p=>String(p.strategy||'scalp')===mode).reduce((sum,p)=>sum+Number(p.risk||0),0)*100;
-  const combinedCapPct=combinedCapNow;
-  const riskCeiling=10;
+  const dailyLimitInput=document.getElementById('daily-loss-limit-input');
+  const dailyLossLimit=Number(selectedRiskProfile.daily_loss_limit_pct||5);
+  if(dailyLimitInput&&document.activeElement!==dailyLimitInput)dailyLimitInput.value=dailyLossLimit.toString();
+  const dailyLossLabel=document.getElementById('daily-loss-current');
+  if(dailyLossLabel)dailyLossLabel.textContent=mode.toUpperCase()+' DAILY LOSS STOP: '+dailyLossLimit.toFixed(1)+'% · OTHER STRATEGIES CONTINUE';
   if(riskInput){riskInput.min='0.1';riskInput.max='10';if(document.activeElement!==riskInput)riskInput.value=configuredRiskPct.toFixed(2).replace(/0+$/,'').replace(/\.$/,'');}
   const riskCurrent=document.getElementById('risk-per-trade-current');
-  if(riskCurrent)riskCurrent.textContent=mode==='scalp_money'?'SCALP MONEY OWN RISK: '+effectiveRiskPct.toFixed(2)+'% PER ENTRY · MARKET-ADAPTIVE POSITIONS UP TO '+maxT:'TARGET RISK: '+effectiveRiskPct.toFixed(3).replace(/0+$/,'').replace(/\.$/,'')+'% PER TRADE · OPEN: '+openRiskPct.toFixed(3)+'% / '+combinedCapPct.toFixed(2)+'% COMBINED';
+  if(riskCurrent)riskCurrent.textContent=mode==='scalp_money'?'SCALP MONEY OWN RISK: '+effectiveRiskPct.toFixed(2)+'% PER ENTRY · MARKET-ADAPTIVE POSITIONS UP TO '+maxT:'TARGET RISK: '+effectiveRiskPct.toFixed(3).replace(/0+$/,'').replace(/\.$/,'')+'% PER TRADE · OPEN: '+openRiskPct.toFixed(3)+'%';
   const adaptiveInput=document.getElementById('adaptive-mode');
   if(adaptiveInput)adaptiveInput.checked=selectedRiskProfile.adaptive_mode!==false;
   const stopInput=document.getElementById('stop-loss-atr');
@@ -1622,6 +1634,17 @@ async function toggleStrategy(strategy,enabled){
   }catch(e){if(el)el.checked=!enabled;toast('Strategy update failed: '+e.message,'err');}
 }
 function setMode(m){mode=m;const p=((S&&S.strategy_risk_profiles)||{})[mode]||{};if(p.max_positions)maxT=p.max_positions;updateUI();}
+async function saveDailyLossLimit(){
+  const input=document.getElementById('daily-loss-limit-input');
+  const value=Number(input&&input.value);
+  if(!Number.isFinite(value)||value<0.1||value>20){toast('Set this strategy daily loss limit between 0.1% and 20%.','err');return;}
+  try{
+    const r=await fetch('/api/strategy-risk/'+mode,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({daily_loss_limit_pct:value})});
+    const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||('HTTP '+r.status));
+    S={...(S||{}),strategy_risk_profiles:{...(S.strategy_risk_profiles||{}),[mode]:d}};
+    updateUI();toast(mode.toUpperCase()+' daily loss limit saved: '+d.daily_loss_limit_pct+'%','ok');
+  }catch(e){toast('Could not save daily loss limit: '+e.message,'err');}
+}
 async function saveBasketRR(){
   const value=Number(document.getElementById('basket-tp-rr').value);
   if(!Number.isFinite(value)||value<0.5||value>3){toast('Basket R:R must be 0.5–3.0.','err');return;}
