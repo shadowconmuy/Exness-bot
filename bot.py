@@ -3874,7 +3874,14 @@ def cache_instrument_conditions(c, sym, force=False):
             if broker_quote and broker_quote != expected_quote:
                 raise ValueError("broker quote currency conflicts with FX symbol")
             if not math.isfinite(size) or size <= 0:
-                size = 100000.0
+                # Exness Standard Cent FX contracts represent 1,000 base units per
+                # cent lot (rather than the 100,000-unit Standard FX contract).
+                # Only use this account-specific fallback when broker metadata omits
+                # contract_size; broker-provided values always take precedence.
+                size = 1000.0 if is_cent_account(
+                    getattr(c, "account_currency", ""),
+                    getattr(c, "account_type", "")
+                ) else 100000.0
             quote = expected_quote
         else:
             quote = broker_quote
@@ -3949,6 +3956,30 @@ def usd_per_quote(c, sym, quote, price):
         raise RuntimeError(f"Invalid USD conversion quote for {currency} via {pair}")
     mid = (bid + ask) / 2
     return mid if currency in _DIRECT else 1.0 / mid
+
+def is_cent_account(currency=None, account_type=None):
+    """Identify an Exness cent account from broker account metadata, not a symbol name."""
+    code = str(currency or "").strip().upper()
+    kind = str(account_type or "").strip().lower().replace("-", "_").replace(" ", "_")
+    cent_codes = {"USC", "EUC", "GBC", "AUC", "CAC", "CHC", "JPC", "NZC"}
+    currency_cent = code in cent_codes or (code.endswith("C") and code[:-1] in _FX)
+    type_cent = "cent" in kind or kind.endswith("_cents")
+    return bool(currency_cent or type_cent)
+
+
+def apply_account_profile_to_client(client, account):
+    """Attach this account's verified sizing profile to its isolated broker client."""
+    account = account if isinstance(account, dict) else {}
+    currency = str(account.get("currency") or account.get("account_currency") or "").strip().upper()
+    account_type = str(account.get("account_type") or account.get("type") or "").strip()
+    if currency:
+        client.account_currency = currency
+    if account_type:
+        client.account_type = account_type
+    client.is_cent_account = is_cent_account(currency or getattr(client, "account_currency", ""),
+                                             account_type or getattr(client, "account_type", ""))
+    return client.is_cent_account
+
 
 def account_currency_to_usd(c, currency):
     """USD value of one account-currency unit; fail closed if conversion is unavailable."""
@@ -7373,11 +7404,17 @@ class AccountEngine:
                        or state.get("currency") or state.get("account_currency") or "").strip().upper()
         if raw is None or raw <= 0 or not currency:
             raise BrokerError("Broker returned invalid equity or no account currency")
+        apply_account_profile_to_client(self.client, {
+            "currency": currency,
+            "account_type": (account or {}).get("account_type") or (account or {}).get("type")
+        })
         fx_to_usd = account_currency_to_usd(self.client, currency)
         equity = raw * fx_to_usd
         if not math.isfinite(equity) or equity <= 0:
             raise BrokerError("Could not safely convert account equity to USD")
         self.state["account_currency"] = currency
+        self.state["is_cent_account"] = bool(getattr(self.client, "is_cent_account", False))
+        self.state["account_sizing_profile"] = "EXNESS_CENT" if self.state["is_cent_account"] else "STANDARD"
         self.state["equity_native"] = raw
         self.state["equity_usd"] = equity
         self.state["account_currency_to_usd"] = fx_to_usd
@@ -8911,8 +8948,12 @@ async def multi_snapshot(account_label: str, request: Request):
         margin_native = _fin(account_state.get("used_margin"))
         if equity_native is None or equity_native <= 0:
             raise RuntimeError("Broker snapshot did not provide valid equity")
+        cent_account = is_cent_account(currency, check.account.get("account_type") or check.account.get("type"))
         return {"account_label": label, "account_mode": check.mode,
                 "live_trading_enabled": bool(meta.get("live_trading_enabled") and meta.get("live_confirmed_at")),
+                "account_type": check.account.get("account_type") or check.account.get("type"),
+                "is_cent_account": cent_account,
+                "account_sizing_profile": "EXNESS_CENT" if cent_account else "STANDARD",
                 "account": account_state, "account_currency": currency,
                 "account_currency_to_usd": fx_to_usd,
                 "equity": equity_native, "equity_native": equity_native,
