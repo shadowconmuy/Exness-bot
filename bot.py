@@ -7911,13 +7911,16 @@ class AccountEngine:
             else:
                 signals = []
         elif mode == "day":
-            wl = [x for x in settings["whitelist"] if x in symbols]
-            signals = [x for x in (safely(day_sigs, self.client, wl) or []) if x["symbol"] not in held]
+            # Day strategy scans the complete broker-verified tradable universe.
+            # Unlike Swing, it does not require a manually maintained whitelist.
+            day_symbols = [symbol for symbol in symbols if symbol not in held]
+            signals = [item for item in (safely(day_sigs, self.client, day_symbols) or [])
+                       if item.get("symbol") in day_symbols]
         status["signals_found"] = len(signals)
         status["scan_stage"] = "evaluating_signals" if signals else "no_signal"
         status["candidate_symbols"] = (len(universe) if mode == "scalp" else
                                        len(pool) if mode == "scalp_money" else
-                                       len(swing_symbols) if mode == "swing" else len(wl))
+                                       len(swing_symbols) if mode == "swing" else len(day_symbols))
         for sig in signals:
             if self._stop.is_set() or not self.state.get("strategy_running", {}).get(mode, False):
                 break
