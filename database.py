@@ -1606,4 +1606,22 @@ def account_performance(user_id, account_label="primary"):
         if item["profit_factor"] == float("inf"):
             item["profit_factor"] = None
             item["profit_factor_note"] = "no losing trades yet"
-    return {"verified": result, "by_strategy": by_strategy, "excluded_unverified_trades": excluded}
+
+    # Account equity history is recorded by the account supervisor from broker equity,
+    # not reconstructed from estimated/unverified trade P&L.
+    equity_curve = []
+    for point in reversed(list_equity(uid, limit=5000, account_label=label)):
+        try:
+            value = float(point.get("equity"))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(value) and value > 0:
+            equity_curve.append({"equity": value, "time": point.get("recorded_at")})
+    return {"verified": result, "by_strategy": by_strategy,
+            "excluded_unverified_trades": excluded,
+            "realized_pnl": result["net_pnl"], "total_pnl": result["net_pnl"],
+            "trades": result["trades"], "trade_count": result["trades"],
+            "wins": result["wins"], "losses": result["losses"],
+            "win_rate": result["win_rate_pct"], "win_rate_pct": result["win_rate_pct"],
+            "profit_factor": result["profit_factor"], "max_drawdown": result["max_drawdown"],
+            "equity_curve": equity_curve}
