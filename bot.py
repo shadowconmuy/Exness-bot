@@ -776,10 +776,7 @@ class RiskManager:
         return RiskDecision(True, min(allowed_usd / eq, HARD_MAX_RISK_PER_TRADE), "", open_usd, loss,
                             {"daily_left_usd": daily_left, "open_positions": len(live_all),
                              "strategy_positions": len(live), "strategy": strategy_key})
-        return RiskDecision(True, min(allowed_usd / eq, HARD_MAX_RISK_PER_TRADE), "", open_usd, loss,
-                            {"combined_left_usd": combined_left, "daily_left_usd": daily_left,
-                             "open_positions": len(live_all), "strategy_positions": len(live),
-                             "strategy": strategy_key})
+
 
 
 def strategy_day_loss_fraction(day_start_equity, positions, trades, strategy):
