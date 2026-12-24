@@ -218,6 +218,9 @@ def _al_state_file(path):
         out[name]=[x for x in (_al_clean(r) for r in rows[-_al_MAX_STORED:]) if x]
     return out
 
+_al_migrated_users = set()
+_al_migration_lock = threading.Lock()
+
 class LearningScope:
     """Shared learning for one user across that user's DEMO and REAL accounts.
     Trade ledgers remain account-specific; verified strategy outcomes and learning-decision
@@ -227,8 +230,11 @@ class LearningScope:
         self.user_id = int(user_id)
         self.account_label = str(account_label)
         self.learning_label = "__user_shared_learning__"
-        # Idempotently import older per-account DEMO/REAL learning into this user's shared pool.
-        app_database.migrate_user_learning_outcomes_to_shared(self.user_id, self.learning_label)
+        # Run the idempotent historical import once per user per process.
+        with _al_migration_lock:
+            if self.user_id not in _al_migrated_users:
+                app_database.migrate_user_learning_outcomes_to_shared(self.user_id, self.learning_label)
+                _al_migrated_users.add(self.user_id)
 
 def _al_state(src):
     """Per-strategy outcomes from the user's shared DEMO+REAL learning namespace."""
