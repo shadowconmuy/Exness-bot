@@ -7186,9 +7186,8 @@ class AccountEngine:
                 return True
         # Ending the final strategy must not abandon its open positions. Keep the
         # account supervisor alive as a position-only manager until they are closed.
-        open_positions = [p for p in self.db.list_positions(self.user_id, self.account_label)
-                          if not p.get("pending_close")]
-        if open_positions:
+        remaining_positions = self.db.list_positions(self.user_id, self.account_label)
+        if remaining_positions:
             return True
         self._stop.set()
         thread = self._thread
@@ -7339,7 +7338,7 @@ class AccountEngine:
             active_names = [name for name in STRATEGY_TIMEFRAME_SECONDS if active.get(name)]
             if not active_names:
                 # Ended strategies' positions continue to be reconciled and managed.
-                if not [p for p in positions if not p.get("pending_close")]:
+                if not positions:
                     self._stop.set()
                 return
             # Reconciliation and position management remain account-scoped and singular.
