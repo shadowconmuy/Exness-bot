@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [user-dashboard-strategy-settings]
+    branches: [main, user-dashboard-strategy-settings]
 
 permissions:
   contents: read
