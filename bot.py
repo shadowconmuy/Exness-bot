@@ -7310,6 +7310,11 @@ class AccountEngine:
     def run_cycle(self):
         """One full engine cycle. Public so tests and the worker thread share exactly one code path."""
         with self._cycle_lock:
+            # Discovery data is shared only within this cycle. Refresh the universe
+            # next cycle while retaining the broker-condition TTL cache.
+            with self._discovery_lock:
+                self._cycle_symbols = None
+                self._cycle_discovery_error = None
             self.state["cycles"] = int(self.state.get("cycles", 0)) + 1
             self.state["last_cycle_at"] = int(self._clock())
             self._entries_blocked = ""
