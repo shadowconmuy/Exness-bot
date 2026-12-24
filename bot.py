@@ -709,7 +709,7 @@ class RiskManager:
           - combined open risk is measured only on that strategy's positions
           - daily loss is measured only for that strategy (see strategy_daily_loss_fraction)
         There is no account-wide open-position ceiling. Each strategy is independent under the
-        per-strategy hard caps (2% / trade, 5 positions, 5% combined, 5% daily loss).
+        per-strategy hard caps (10% / trade, 10 positions, 10% combined, 5% daily loss).
         """
         def deny(reason, **details):
             return RiskDecision(False, 0.0, reason, details=details)
@@ -5127,7 +5127,7 @@ class Engine:
             if not _decision.allowed:
                 print(f"[exec skip] {sym}: mandatory risk limit: {_decision.reason}")
                 return
-            risk = min(risk, _decision.risk_fraction)     # never above the 2% / 5% / 5% / 5% limits
+            risk = min(risk, _decision.risk_fraction)     # never above the 10% / 10 / 10% / 5% limits
             spec = contract_spec(sym)
             if not spec: print(f"[exec] {sym}: unknown contract size, skipped (add it to CONTRACT_SIZES)"); return
             # Weekend permission is instrument-specific: only an explicit current
@@ -8102,7 +8102,7 @@ class AccountEngine:
         if slippage_pct is None or slippage_pct > max_slip or over_risk:
             try:
                 self.client.close_position(str(broker_id), idempotency_key=f"slip-{key}")
-                self._record_management(position, "Fill closed: actual stop-loss exposure above 2%" if over_risk else
+                self._record_management(position, "Fill closed: actual stop-loss exposure above 10%" if over_risk else
                                         ("Fill rejected by slippage guard" if slippage_pct is not None else "Fill price unavailable; closed"))
             except Exception as close_error:
                 self._halt("Fill slippage could not be accepted and the close failed; reconcile before restarting")
@@ -12270,7 +12270,7 @@ _TERMS_TEMPLATE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"
 <h1>Terms &amp; Risk Disclosure</h1><p class="muted" style="color:var(--muted)">Plain-language summary. Last updated 2026.</p>
 <h2>1. What ExnessBot is</h2><p>ExnessBot is software that connects to <em>your own</em> Exness account using API keys you provide and can place trades automatically according to settings you choose. It is not a broker, a financial adviser, or an investment service, and it is not affiliated with or endorsed by Exness.</p>
 <h2>2. Risk of loss</h2><p>Forex and CFD trading is leveraged and carries a substantial risk of losing some or all of your capital, including money you cannot afford to lose. Signals, automation, statistics, backtests and adaptive learning do not guarantee future results. Past performance does not predict future performance. Software can fail, brokers can reject or delay orders, and markets can gap through stop-losses.</p>
-<h2>3. Built-in limits are not a guarantee</h2><p>ExnessBot enforces a 2% maximum risk per trade, 5 open positions, 5% combined open risk and a 5% daily loss stop on both DEMO and REAL accounts. These limits reduce, but do not remove, the chance of loss, and slippage or gaps can make actual losses larger than planned.</p>
+<h2>3. Built-in limits are not a guarantee</h2><p>ExnessBot enforces a maximum configured risk of 10% per trade, up to 10 open positions per strategy, a 10% combined open-risk ceiling per strategy and a 5% daily loss stop on both DEMO and REAL accounts. These limits reduce, but do not remove, the chance of loss, and slippage or gaps can make actual losses larger than planned.</p>
 <h2>4. DEMO and REAL accounts</h2><p>Start with a DEMO account. REAL trading is enabled only when you authorize it for a specific account. You are solely responsible for that decision and for every order placed from your account. You can disable REAL trading at any time and use the emergency stop.</p>
 <h2>5. Your data and keys</h2><p>Your broker credentials are encrypted before storage and are used only for your own account. Other users cannot see them. The platform owner can manage user access (suspend or activate accounts) but does not need, and does not get, access to your keys or trading data through the app.</p>
 <h2>6. Your account</h2><p>You are responsible for keeping your password confidential and for activity under your account. Use a strong, unique password.</p>
