@@ -11193,7 +11193,10 @@ _PORTAL_JS = r"""(function () {
     }
     var profiles = Object.assign({}, (S.settings && S.settings.strategy_profiles) || {});
     profiles[mode] = p;
+    var caps = Object.assign({}, (S.settings && S.settings.strategy_max_positions) || {});
+    caps[mode] = p.max_positions;
     var settings = Object.assign({}, S.settings || {}, { mode: mode, strategy_profiles: profiles,
+      strategy_max_positions: caps,
       risk_per_trade: p.risk_per_trade, max_positions: p.max_positions,
       symbol_cooldown_seconds: p.symbol_cooldown_seconds,
       stop_loss_atr: p.stop_loss_atr, take_profit_atr: p.take_profit_atr,
