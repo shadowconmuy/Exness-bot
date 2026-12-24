@@ -7408,6 +7408,8 @@ class AccountEngine:
                 status.update(running=True, last_scan_at=int(self._clock()), scan_completed_at=None,
                               scan_stage="starting", eligible_symbols=0, candidate_symbols=0,
                               signals_found=0, entry_attempts=0, last_entry_rejection=None, last_error="",
+                              entry_fills_confirmed=0, entry_rejections_by_reason={},
+                              last_entry_signal=None, last_entry_result=None,
                               discovery_checked=0, discovery_cursor=0, discovery_total=0,
                               discovery_eligible_total=0, discovery_progress_pct=0.0,
                               signal_checks_started=0, signal_checks_completed=0,
@@ -7925,6 +7927,13 @@ class AccountEngine:
             if self._stop.is_set() or not self.state.get("strategy_running", {}).get(mode, False):
                 break
             status["entry_attempts"] = int(status.get("entry_attempts", 0) or 0) + 1
+            status["last_entry_signal"] = {
+                "symbol": str(sig.get("symbol", "")).upper(),
+                "side": str(sig.get("side", "")).lower(),
+                "setup_type": str(sig.get("setup_type", "general")),
+                "quality_score": _fin(sig.get("quality_score")),
+                "at": int(self._clock()),
+            }
             positions = self.db.list_positions(self.user_id, self.account_label)
             strategy_open = [p for p in positions if not p.get("pending_close")
                               and str(p.get("strategy", "scalp")).lower() == mode]
@@ -7934,6 +7943,16 @@ class AccountEngine:
             if outcome:
                 self.state["last_entry_rejection"] = outcome
                 status["last_entry_rejection"] = outcome
+                reason = str(outcome.get("reason") or "unspecified rejection")
+                counts = status.setdefault("entry_rejections_by_reason", {})
+                counts[reason] = int(counts.get(reason, 0) or 0) + 1
+                status["last_entry_result"] = {
+                    "status": "rejected",
+                    "symbol": str(sig.get("symbol", "")).upper(),
+                    "side": str(sig.get("side", "")).lower(),
+                    "reason": reason,
+                    "at": int(self._clock()),
+                }
 
     # ---------------- entry validation and execution ----------------
     def _validate_signal(self, sig):
@@ -8265,6 +8284,17 @@ class AccountEngine:
                                     operation_id=str((result.get("operation") or {}).get("operation_id", "")) or None)
         self.state.pop("unresolved_order", None)
         self.state["positions"] = stored
+        strategy_status = self.state.setdefault("strategy_status", {}).setdefault(str(plan.get("strategy", "")).lower(), {})
+        strategy_status["entry_fills_confirmed"] = int(strategy_status.get("entry_fills_confirmed", 0) or 0) + 1
+        strategy_status["last_entry_result"] = {
+            "status": "broker_fill_confirmed",
+            "symbol": symbol,
+            "side": side,
+            "position_id": str(broker_id),
+            "lots": float(filled),
+            "risk_pct": round(float(position.get("risk", 0.0) or 0.0) * 100.0, 4),
+            "at": int(self._clock()),
+        }
         self._record_management(position, "Position opened", lots=position["lots"], stop_loss=position["sl"],
                                 take_profit=position["tp"], risk_pct=round(plan["risk"] * 100, 4))
         max_slip = float(settings["max_slippage_atr_pct"])
@@ -8274,6 +8304,15 @@ class AccountEngine:
                 self.client.close_position(str(broker_id), idempotency_key=f"slip-{key}")
                 self._record_management(position, "Fill closed: actual stop-loss exposure above 10%" if over_risk else
                                         ("Fill rejected by slippage guard" if slippage_pct is not None else "Fill price unavailable; closed"))
+                strategy_status["last_entry_result"] = {
+                    "status": "fill_closed_by_safety_guard",
+                    "symbol": symbol,
+                    "side": side,
+                    "position_id": str(broker_id),
+                    "reason": "actual risk exceeded 10%" if over_risk else
+                              ("slippage exceeded configured limit" if slippage_pct is not None else "fill price unavailable"),
+                    "at": int(self._clock()),
+                }
             except Exception as close_error:
                 self._halt("Fill slippage could not be accepted and the close failed; reconcile before restarting")
                 self.state["last_management_error"] = _redact_diagnostic_text(close_error)
