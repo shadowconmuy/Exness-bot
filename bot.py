@@ -7407,7 +7407,12 @@ class AccountEngine:
                 status = self.state.setdefault("strategy_status", {}).setdefault(strategy_name, {})
                 status.update(running=True, last_scan_at=int(self._clock()), scan_completed_at=None,
                               scan_stage="starting", eligible_symbols=0, candidate_symbols=0,
-                              signals_found=0, entry_attempts=0, last_entry_rejection=None, last_error="")
+                              signals_found=0, entry_attempts=0, last_entry_rejection=None, last_error="",
+                              discovery_checked=0, discovery_cursor=0, discovery_total=0,
+                              discovery_eligible_total=0, discovery_progress_pct=0.0,
+                              signal_checks_started=0, signal_checks_completed=0,
+                              signal_errors=0, no_signal_count=0, last_signal_error="",
+                              last_signal_error_symbol=None, last_signal_check_at=None)
                 try:
                     self._scan_and_enter(positions, equity, start, today, check, strategy=strategy_name)
                     status["scan_stage"] = "completed"
@@ -7782,6 +7787,11 @@ class AccountEngine:
         status["eligible_symbols"] = len(symbols)
         status["discovery_checked"] = self._discovery_checked
         status["discovery_total"] = self._discovery_total
+        status["discovery_cursor"] = self._discovery_index
+        status["discovery_eligible_total"] = len(self._discovery_eligible)
+        status["discovery_progress_pct"] = round(
+            100.0 * self._discovery_index / max(1, self._discovery_total), 1
+        )
         status["discovery_complete"] = self._discovery_complete
         status["scan_stage"] = "checking_strategy_gate"
         held = {str(p.get("symbol", "")).upper() for p in positions if not p.get("pending_close")}
@@ -7803,14 +7813,43 @@ class AccountEngine:
         status.pop("scan_block_reason", None)
         status["scan_stage"] = "evaluating_signals"
         signals = []
+        # Per-strategy signal diagnostics. These distinguish "no setup" from
+        # broker/data failures without weakening any entry or risk filter.
+        status["signal_checks_started"] = 0
+        status["signal_checks_completed"] = 0
+        status["signal_errors"] = 0
+        status["no_signal_count"] = 0
+        status["last_signal_error"] = ""
+        status["last_signal_error_symbol"] = None
+        status["last_signal_check_at"] = None
         def safely(fn, *args):
+            symbol_hint = None
+            if len(args) > 1 and isinstance(args[1], str):
+                symbol_hint = args[1]
+            elif len(args) > 1 and isinstance(args[1], (list, tuple)):
+                symbol_hint = ",".join(str(x) for x in args[1][:5])
+            status["signal_checks_started"] = int(status.get("signal_checks_started", 0) or 0) + 1
             try:
-                return fn(*args)
+                result = fn(*args)
+                status["signal_checks_completed"] = int(status.get("signal_checks_completed", 0) or 0) + 1
+                status["last_signal_check_at"] = int(self._clock())
+                if not result:
+                    status["no_signal_count"] = int(status.get("no_signal_count", 0) or 0) + 1
+                return result
             except BrokerError as exc:
-                self.state["last_error"] = _redact_diagnostic_text(exc)
+                message = _redact_diagnostic_text(exc)
+                self.state["last_error"] = message
+                status["signal_errors"] = int(status.get("signal_errors", 0) or 0) + 1
+                status["last_signal_error"] = message
+                status["last_signal_error_symbol"] = symbol_hint
+                return None
             except Exception as exc:
-                self.state["last_error"] = _redact_diagnostic_text(f"{type(exc).__name__}: {exc}")
-            return None
+                message = _redact_diagnostic_text(f"{type(exc).__name__}: {exc}")
+                self.state["last_error"] = message
+                status["signal_errors"] = int(status.get("signal_errors", 0) or 0) + 1
+                status["last_signal_error"] = message
+                status["last_signal_error_symbol"] = symbol_hint
+                return None
         if mode == "scalp":
             # Scalp evaluates the broker-verified tradable universe directly. Ranking is
             # deliberately not an entry prerequisite: every eligible symbol gets its turn,
