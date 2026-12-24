@@ -7586,7 +7586,7 @@ class AccountEngine:
         allowed, reason, detail = _al_strategy_gate(self.learning, mode)
         if self._gate_state.get(mode) != allowed:
             self._gate_state[mode] = allowed
-            self.db.record_learning_decision(self.user_id, self.account_label, "strategy_gate_allow" if allowed else "strategy_gate_pause",
+            self.db.record_learning_decision(self.user_id, self.learning.learning_label, "strategy_gate_allow" if allowed else "strategy_gate_pause",
                                              mode, None, {"reason": reason, **{k: v for k, v in detail.items() if k in ("status", "sample")}})
         if not allowed:
             self.state["last_learning_guard"] = reason
@@ -7678,7 +7678,7 @@ class AccountEngine:
         if learning_on and settings.get("learning_direction_override") is not False:
             decision = _al_direction_decision(self.learning, strategy, symbol, session, sig.get("setup_type", "general"), original_side)
             if decision.get("changed"):
-                self.db.record_learning_decision(self.user_id, self.account_label, "direction_override", strategy, symbol,
+                self.db.record_learning_decision(self.user_id, self.learning.learning_label, "direction_override", strategy, symbol,
                                                  {k: decision.get(k) for k in ("original_side", "side", "status", "reason")})
             sig["side"] = decision.get("side", original_side)
             sig["direction_learning"] = decision
@@ -7686,7 +7686,7 @@ class AccountEngine:
         side = sig["side"]
         ok_ctx, ctx_reason = _al_should_allow_context(self.learning, strategy, symbol, session, side)
         if not ok_ctx:
-            self.db.record_learning_decision(self.user_id, self.account_label, "context_block", strategy, symbol, {"reason": ctx_reason})
+            self.db.record_learning_decision(self.user_id, self.learning.learning_label, "context_block", strategy, symbol, {"reason": ctx_reason})
             return self._reject(sig, ctx_reason)
         if not cache_instrument_conditions(self.client, symbol, force=True):
             return self._reject(sig, "instrument metadata is unavailable or unsupported")
@@ -9001,7 +9001,7 @@ async def multi_account_learning(account_label: str, request: Request):
     scope = LearningScope(user["id"], label)
     return {"status": _al_get_status(scope, _al_DEFAULTS), "scorecard": _al_scorecard(scope),
             "learning_scope": "shared_across_this_users_demo_and_real_accounts",
-            "decisions": app_database.list_learning_decisions(user["id"], label)}
+            "decisions": app_database.list_learning_decisions(user["id"], scope.learning_label)}
 
 @app.put("/api/accounts/{account_label}/settings")
 async def multi_save_settings(account_label: str, r: MultiSettingsRequest, request: Request):
