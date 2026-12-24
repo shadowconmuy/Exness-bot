@@ -7152,6 +7152,16 @@ class AccountEngine:
         self._discovery_lock = threading.Lock()
         self._cycle_symbols = None
         self._cycle_discovery_error = None
+        # Instrument conditions are checked in bounded batches across cycles.
+        # This prevents a 100+ symbol account from holding the entire engine
+        # cycle for several minutes while respecting Exness GET pacing.
+        self._discovery_instruments = None
+        self._discovery_index = 0
+        self._discovery_eligible = []
+        self._discovery_complete = False
+        self._discovery_refreshed_at = 0.0
+        self._discovery_total = 0
+        self._discovery_checked = 0
         self._scan_symbol = None; self._scan_day = None; self._scan_offset = 0
         self._scalp_scan_offset = 0
         self._entries_blocked = ""                 # reason entries are blocked this cycle ('' = open)
@@ -7673,13 +7683,13 @@ class AccountEngine:
                 self._record_management(p, "Broker-confirmed ATR trailing stop", stop_loss=proposed, r_multiple=round(r_mult, 3))
 
     def _discover_cycle_symbols(self):
-        """Return one account-scoped, broker-verified symbol universe for this engine cycle.
+        """Return the currently verified account universe, extending it in small batches.
 
-        The lock ensures concurrent strategy workers do not duplicate Exness
-        instrument-list and per-symbol contract-condition requests. Cache lifetime
-        is exactly one run_cycle; existing instrument metadata TTL remains in force
-        across cycles. Any discovery failure is shared and fails closed for all
-        strategies rather than allowing one worker to proceed with partial data.
+        All strategy workers share one result per cycle. The first worker advances
+        the persistent discovery cursor by a bounded number of instruments; later
+        workers immediately reuse that partial result. This keeps every strategy
+        moving while avoiding duplicate Exness conditions requests and respecting
+        the client's global GET rate gate. Unknown/invalid metadata remains excluded.
         """
         with self._discovery_lock:
             if self._cycle_symbols is not None:
@@ -7687,11 +7697,54 @@ class AccountEngine:
             if self._cycle_discovery_error is not None:
                 raise RuntimeError(self._cycle_discovery_error)
             try:
-                instruments = _with_retry(
-                    self.client.get_instruments, sleep=self._sleep, stop=self._stop
+                now = self._clock()
+                # Start a fresh account-universe pass only initially or after a
+                # completed pass has aged out. Never discard an unfinished cursor.
+                refresh_due = (
+                    self._discovery_instruments is None
+                    or (self._discovery_complete
+                        and now - self._discovery_refreshed_at >= 300)
                 )
-                symbols = discover_tradable_symbols(self.client, instruments)
-                self._cycle_symbols = tuple(symbols)
+                if refresh_due:
+                    instruments = _with_retry(
+                        self.client.get_instruments, sleep=self._sleep, stop=self._stop
+                    )
+                    if not isinstance(instruments, list):
+                        raise BrokerError("Exness instruments response was not a list")
+                    normalized = []
+                    seen = set()
+                    for item in instruments:
+                        sym = str((item.get("symbol", "") if isinstance(item, dict) else item) or "").strip().upper()
+                        if sym and sym not in seen:
+                            seen.add(sym)
+                            normalized.append(sym)
+                    self._discovery_instruments = normalized
+                    self._discovery_index = 0
+                    self._discovery_eligible = []
+                    self._discovery_complete = False
+                    self._discovery_refreshed_at = now
+                    self._discovery_total = len(normalized)
+                    self._discovery_checked = 0
+
+                instruments = self._discovery_instruments or []
+                try:
+                    batch_size = max(1, min(30, int(os.getenv("EXNESS_DISCOVERY_BATCH_SIZE", "12"))))
+                except (TypeError, ValueError):
+                    batch_size = 12
+                stop_at = min(len(instruments), self._discovery_index + batch_size)
+                while self._discovery_index < stop_at and not self._stop.is_set():
+                    sym = instruments[self._discovery_index]
+                    self._discovery_index += 1
+                    if cache_instrument_conditions(self.client, sym):
+                        self._discovery_eligible.append(sym)
+                    self._discovery_checked += 1
+                self._discovery_complete = self._discovery_index >= len(instruments)
+                self._cycle_symbols = tuple(self._discovery_eligible)
+                print(
+                    f"[instrument discovery] checked={self._discovery_checked}/"
+                    f"{self._discovery_total} eligible={len(self._discovery_eligible)} "
+                    f"complete={self._discovery_complete}"
+                )
                 return list(self._cycle_symbols)
             except Exception as exc:
                 self._cycle_discovery_error = _redact_diagnostic_text(
@@ -7714,6 +7767,9 @@ class AccountEngine:
         status["scan_stage"] = "discovering_markets"
         symbols = self._discover_cycle_symbols()
         status["eligible_symbols"] = len(symbols)
+        status["discovery_checked"] = self._discovery_checked
+        status["discovery_total"] = self._discovery_total
+        status["discovery_complete"] = self._discovery_complete
         status["scan_stage"] = "checking_strategy_gate"
         held = {str(p.get("symbol", "")).upper() for p in positions if not p.get("pending_close")}
         allowed, reason, detail = _al_strategy_gate(self.learning, mode)
