@@ -2323,11 +2323,13 @@ def configured_risk_per_trade():
     return max(0.005,min(risk,cap))
 
 def max_combined_open_risk():
-    try:configured=configured_risk_per_trade();slots=max(1,int(BOT_STATE.get("max_trades",1)))
-    except (TypeError,ValueError):configured,slots=0.01,1
-    profile=account_risk_profile(BOT_STATE.get("account_mode"))
-    cap=min(HARD_MAX_COMBINED_OPEN_RISK,float(profile.get("max_combined_open_risk_pct",HARD_MAX_COMBINED_OPEN_RISK*100.0))/100.0) if BOT_STATE.get("account_mode")=="DEMO" else min(HARD_MAX_COMBINED_OPEN_RISK,LIVE_MAX_COMBINED_OPEN_RISK)
-    return cap
+    try: configured=configured_risk_per_trade(); slots=max(1,int(BOT_STATE.get("max_trades",1)))
+    except (TypeError,ValueError): configured,slots=0.01,1
+    mode=BOT_STATE.get("account_mode")
+    profile=account_risk_profile(mode)
+    mode_ceiling=LIVE_MAX_COMBINED_OPEN_RISK if mode=="REAL" else HARD_MAX_COMBINED_OPEN_RISK
+    configured_cap=float(profile.get("max_combined_open_risk_pct",mode_ceiling*100.0))/100.0
+    return max(0.0025,min(mode_ceiling,HARD_MAX_COMBINED_OPEN_RISK,configured_cap))
 
 _kc = {"m": None, "d": {}}
 def _kdf(salt): return hashlib.scrypt(KEYS_PASSPHRASE.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
@@ -5873,7 +5875,8 @@ def status(u: str = Depends(current_user)):
     available_open_risk_pct = max(0.0, max_combined_open_risk() * 100.0 - open_risk_pct)
     mode=BOT_STATE.get("account_mode")
     risk_profile=account_risk_profile(mode)
-    risk_limits = {"max_per_trade_pct": DEMO_RISK_MAX_PCT, "max_positions": DEMO_MAX_POSITIONS}
+    risk_limits = {"max_per_trade_pct": LIVE_MAX_RISK_PER_TRADE*100.0 if mode=="REAL" else DEMO_RISK_MAX_PCT,
+                   "max_positions": LIVE_MAX_POSITIONS if mode=="REAL" else DEMO_MAX_POSITIONS}
     strategy_profiles = {k: strategy_risk_profile(k) for k in STRATEGY_RISK_DEFAULTS}
     return {**BOT_STATE,"risk_profile":risk_profile,"strategy_risk_profiles":strategy_profiles,"risk_limits":risk_limits,"strategy_running":dict(BOT_STATE.get("strategy_running") or {}),"positions":ps,
             "today_pnl": round(e - ds, 2) if ds > 0 and e > 0 else 0.0,
