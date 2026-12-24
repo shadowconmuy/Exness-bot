@@ -219,25 +219,33 @@ def _al_state_file(path):
     return out
 
 class LearningScope:
-    """One user/account learning namespace stored in the database. Outcomes are keyed by
-    (user_id, account_label), so one user's results can never train or inform another's."""
-    __slots__ = ("user_id", "account_label")
+    """Shared learning for one user across that user's DEMO and REAL accounts.
+    Account-specific trade ledgers and decision audits remain separate; only verified
+    strategy outcomes are pooled. The user ID is always part of the database key."""
+    __slots__ = ("user_id", "account_label", "learning_label")
     def __init__(self, user_id, account_label):
-        self.user_id = int(user_id); self.account_label = str(account_label)
+        self.user_id = int(user_id)
+        self.account_label = str(account_label)
+        self.learning_label = "__user_shared_learning__"
 
 def _al_state(src):
-    """Per-strategy outcome lists from a LearningScope (database) or a legacy JSON file path."""
+    """Per-strategy outcomes from the user's shared DEMO+REAL learning namespace."""
     if isinstance(src, LearningScope):
         return {name: [x for x in (_al_clean(r) for r in app_database.list_learning_outcomes(
-                    src.user_id, src.account_label, name, limit=_al_MAX_STORED)) if x]
+                    src.user_id, src.learning_label, name, limit=_al_MAX_STORED)) if x]
                 for name in _al_STRATEGIES}
     return _al_state_file(src)
 
 def _al_record_closed_trade(src, trade):
-    """Learn from one closed trade. For a LearningScope only broker-realised net P&L is accepted
-    (database.record_learning_outcome refuses anything else, including estimates)."""
+    """Pool only broker-realised net P&L. Prefix broker IDs with the source account so
+    identical broker position IDs on separate accounts cannot suppress each other."""
     if isinstance(src, LearningScope):
-        return bool(app_database.record_learning_outcome(src.user_id, src.account_label, trade))
+        item = dict(trade or {})
+        broker_id = item.get("id") or item.get("broker_trade_id")
+        if broker_id is not None:
+            item["id"] = f"{src.account_label}:{broker_id}"
+            item.pop("broker_trade_id", None)
+        return bool(app_database.record_learning_outcome(src.user_id, src.learning_label, item))
     return _al_record_closed_trade_file(src, trade)
 
 def _al_money_metrics(rows):
@@ -8961,7 +8969,8 @@ async def multi_account_data(account_label: str, request: Request):
     return {"settings": app_database.get_settings(uid, label), "positions": app_database.list_positions(uid, label),
             "trades": app_database.list_trades(uid, account_label=label), "equity": app_database.list_equity(uid, account_label=label),
             "management_events": app_database.list_management_events(uid, account_label=label),
-            "learning": _al_get_status(LearningScope(uid, label), _al_DEFAULTS)}
+            "learning": _al_get_status(LearningScope(uid, label), _al_DEFAULTS),
+            "learning_scope": "shared_across_this_users_demo_and_real_accounts"}
 
 @app.get("/api/accounts/{account_label}/status")
 async def multi_account_status(account_label: str, request: Request):
@@ -8991,6 +9000,7 @@ async def multi_account_learning(account_label: str, request: Request):
     user, label, _meta = _owned_account(request, account_label)
     scope = LearningScope(user["id"], label)
     return {"status": _al_get_status(scope, _al_DEFAULTS), "scorecard": _al_scorecard(scope),
+            "learning_scope": "shared_across_this_users_demo_and_real_accounts",
             "decisions": app_database.list_learning_decisions(user["id"], label)}
 
 @app.put("/api/accounts/{account_label}/settings")
