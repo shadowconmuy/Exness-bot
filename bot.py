@@ -139,7 +139,7 @@ except ImportError:
 from collections import defaultdict, deque
 
 _al_LOCK = threading.RLock()
-_al_STRATEGIES = ("scalp", "day", "swing", "scalp_money")
+_al_STRATEGIES = ("scalp", "day", "swing", "scalp_money", "cash")
 _al_DEFAULTS = {"max_spread_atr_pct":25.0,"symbol_cooldown_minutes":3,"max_open_positions":3,"max_atr_ratio_pct":250.0,"currency_exposure_cap_pct":20.0,"max_slippage_atr_pct":10.0}
 _al_BOUNDS = {"max_spread_atr_pct":(1.0,100.0),"symbol_cooldown_minutes":(0,240),"max_open_positions":(1,10),"max_atr_ratio_pct":(110.0,1000.0),"currency_exposure_cap_pct":(0.05,20.0),"max_slippage_atr_pct":(1.0,50.0)}
 _al_MIN_SAMPLE, _al_WINDOW, _al_CONTEXT_MIN, _al_MAX_STORED = 30, 60, 24, 2000
@@ -205,19 +205,19 @@ _al_migrated_users = set()
 _al_migration_lock = threading.Lock()
 
 class LearningScope:
-    """Shared learning for one user across that user's DEMO and REAL accounts.
-    Trade ledgers remain account-specific; verified strategy outcomes and learning-decision
-    audits are pooled only within this user. The user ID remains part of every database key."""
-    __slots__ = ("user_id", "account_label", "learning_label")
-    def __init__(self, user_id, account_label):
+    """Per-user learning namespace. CASH has a private scope; existing strategies keep their prior scope."""
+    __slots__ = ("user_id", "account_label", "learning_label", "strategy")
+    def __init__(self, user_id, account_label, strategy=None, environment=None):
         self.user_id = int(user_id)
         self.account_label = str(account_label)
-        self.learning_label = "__user_shared_learning__"
-        # Run the idempotent historical import once per user per process.
-        with _al_migration_lock:
-            if self.user_id not in _al_migrated_users:
-                app_database.migrate_user_learning_outcomes_to_shared(self.user_id, self.learning_label)
-                _al_migrated_users.add(self.user_id)
+        self.strategy = str(strategy or "").lower() or None
+        self.environment = str(environment or "").lower() or None
+        self.learning_label = f"__cash_strategy_learning__:{self.account_label}:{self.environment or 'unknown'}" if self.strategy == "cash" else "__user_shared_learning__"
+        if self.strategy != "cash":
+            with _al_migration_lock:
+                if self.user_id not in _al_migrated_users:
+                    app_database.migrate_user_learning_outcomes_to_shared(self.user_id, self.learning_label)
+                    _al_migrated_users.add(self.user_id)
 
 def _al_state(src):
     """Per-strategy outcomes from the user's shared DEMO+REAL learning namespace."""
@@ -3724,6 +3724,116 @@ def scalp_money_sig(client, sym, stage=None):
 
 
 
+
+_CASH_FX_CODES = {"USD","EUR","GBP","JPY","CHF","CAD","AUD","NZD","NOK","SEK","DKK","PLN","SGD","HKD","CNH","MXN","ZAR","ILS","THB"}
+
+
+def cash_category_allowed(client, symbol, settings):
+    """Map broker instrument category metadata to CASH user-selected categories."""
+    selected = settings.get("cash_categories") or ["forex", "metals", "indices", "energies", "crypto", "other"]
+    selected = {str(x).lower() for x in selected}
+    try:
+        meta = getattr(client, "_instrument_specs", {}).get(str(symbol).upper(), {})
+        cond = meta.get("conditions", {}) if isinstance(meta, dict) else {}
+        raw = str(cond.get("category", "") or "").lower()
+    except Exception:
+        raw = ""
+    if raw in ("forex", "currencies", "currency", "fx"): category = "forex"
+    elif "metal" in raw: category = "metals"
+    elif "index" in raw or "indices" in raw: category = "indices"
+    elif "energ" in raw or "oil" in raw or "gas" in raw: category = "energies"
+    elif "crypto" in raw: category = "crypto"
+    elif raw: category = "other"
+    else:
+        sym = str(symbol).upper()
+        category = "forex" if len(sym) == 6 and sym.isalpha() and sym[:3] in _CASH_FX_CODES and sym[3:] in _CASH_FX_CODES else "other"
+    return category in selected
+
+def cash_currency_strength(client, symbols):
+    """Relative currency strength from recent H1 returns across a broker-verified scan batch."""
+    totals, counts = defaultdict(float), defaultdict(int)
+    for symbol in symbols:
+        sym = str(symbol or "").upper()
+        if len(sym) != 6 or not sym.isalpha() or sym[:3] not in _CASH_FX_CODES or sym[3:] not in _CASH_FX_CODES:
+            continue
+        try:
+            candles = cached(client, sym, "H1", 40)
+            closes = [float(x["close"]) for x in candles]
+            if len(closes) < 14 or closes[-14] <= 0: continue
+            move = (closes[-1] / closes[-14] - 1.0) * 100.0
+            if not math.isfinite(move): continue
+            totals[sym[:3]] += move; counts[sym[:3]] += 1
+            totals[sym[3:]] -= move; counts[sym[3:]] += 1
+        except Exception:
+            continue
+    return {currency: totals[currency] / max(1, counts[currency]) for currency in totals}
+
+def cash_sig(client, symbol, strength_map, existing_positions, settings, equity):
+    """CASH trend/structure signal with confirmation-gated ATR-adaptive grid additions."""
+    sym = str(symbol or "").upper()
+    candles = cached(client, sym, "M15", 120)
+    if len(candles) < 60: return None
+    closes = [float(x["close"]) for x in candles]
+    fast, slow = ema(closes, 20), ema(closes, 50)
+    momentum, strength, volatility = rsi(closes, 14), adx(candles, 14), atr(candles, 14)
+    if not all(math.isfinite(x) for x in (fast, slow, momentum, strength, volatility)) or volatility <= 0: return None
+    last, prev = candles[-1], candles[-2]
+    prior = candles[-21:-1]
+    if len(prior) < 20: return None
+    resistance = max(float(x["high"]) for x in prior)
+    support = min(float(x["low"]) for x in prior)
+    is_fx = len(sym) == 6 and sym.isalpha() and sym[:3] in _CASH_FX_CODES and sym[3:] in _CASH_FX_CODES
+    gap = (float(strength_map.get(sym[:3], 0.0)) - float(strength_map.get(sym[3:], 0.0))) if is_fx else 0.0
+    min_gap = float(settings.get("cash_min_strength_gap", 0.02))
+    up = fast > slow and float(last["close"]) > fast and momentum >= 51 and strength >= 14
+    down = fast < slow and float(last["close"]) < fast and momentum <= 49 and strength >= 14
+    if is_fx:
+        up = up and gap >= min_gap
+        down = down and gap <= -min_gap
+    buy_ok = up and (float(last["close"]) > float(prev["high"]) or
+                     (float(last["low"]) <= fast + 0.20*volatility and float(last["close"]) > float(last["open"])))
+    sell_ok = down and (float(last["close"]) < float(prev["low"]) or
+                        (float(last["high"]) >= fast - 0.20*volatility and float(last["close"]) < float(last["open"])))
+    if not buy_ok and not sell_ok: return None
+    side = "buy" if buy_ok else "sell"
+    quality = min(95.0, 42.0 + min(25.0, strength*0.65) + min(12.0, abs(momentum-50)*0.6) +
+                  (min(12.0, abs(gap)*30.0) if is_fx else 6.0) +
+                  (4.0 if (float(last["close"]) > resistance if side == "buy" else float(last["close"]) < support) else 0.0))
+    if quality < float(settings.get("cash_min_entry_quality", 55.0)): return None
+    ratio = 100.0
+    try:
+        _cur, measured = volatility_atr_baseline(candles, 14, 30, 5)
+        if measured is not None and math.isfinite(float(measured)): ratio = float(measured)
+    except Exception: pass
+    basket_id = f"cash:{sym}:{side}"
+    members = [p for p in existing_positions if str(p.get("basket_id") or "") == basket_id and not p.get("pending_close")]
+    base_spacing = volatility * float(settings.get("cash_grid_sensitivity", 1.2))
+    volatility_factor = max(0.75, min(1.60, ratio/100.0))
+    trend_factor = max(0.85, min(1.35, 1.25-min(0.40,strength/100.0)))
+    momentum_factor = 1.0 + min(0.35, max(0.0, (55.0-momentum)/40.0) if side == "buy" else max(0.0, (momentum-45.0)/40.0))
+    obstacle_distance = max(0.0, (resistance-float(last["close"])) if side == "buy" else (float(last["close"])-support))
+    structure_factor = 1.0 + 0.20 * max(0.0, 1.0-obstacle_distance/max(volatility,1e-12))
+    basket_risk = sum(max(0.0,float(p.get("risk_usd",0) or 0)) for p in members)
+    basket_pnl = sum(float(p.get("pnl",p.get("unrealized_pnl",0)) or 0) for p in members)
+    max_basket_risk = max(1.0,float(equity)*float(settings.get("cash_max_basket_risk_pct",3.0))/100.0)
+    exposure_factor = 1.0 + min(0.50, 0.50*basket_risk/max_basket_risk)
+    floating_loss_factor = 1.0 + min(0.50, 0.25*max(0.0,-basket_pnl)/max(1.0,basket_risk))
+    spacing = base_spacing * volatility_factor * trend_factor * momentum_factor * structure_factor * exposure_factor * floating_loss_factor
+    if any(str(p.get("side","")).lower() != side for p in existing_positions
+           if str(p.get("symbol","")).upper() == sym and not p.get("pending_close")): return None
+    if members:
+        latest_member = max(members, key=lambda p: _fin(p.get("opened_at"),0.0) or 0.0)
+        latest_entry = float(latest_member.get("entry",0) or 0)
+        adverse = latest_entry-float(last["close"]) if side=="buy" else float(last["close"])-latest_entry
+        if adverse < spacing: return None
+    key = json.dumps([sym,side,last.get("time",last.get("timestamp",last.get("from"))),last.get("open"),last.get("high"),last.get("low"),last.get("close")],separators=(",",":"),default=str)
+    signal_id = hashlib.sha256(key.encode()).hexdigest()[:24]
+    return {"symbol":sym,"side":side,"strategy":"cash","setup_type":"adaptive_grid_trend","atr":volatility,
+            "quality_score":round(quality,3),"signal_id":signal_id,"basket_id":basket_id,
+            "grid_level":len(members),"grid_spacing":spacing,"atr_ratio_pct":ratio,
+            "currency_strength":{"base":strength_map.get(sym[:3]) if is_fx else None,
+                                 "quote":strength_map.get(sym[3:]) if is_fx else None,"gap":gap if is_fx else None}}
+
 def swing_sigs(client, syms):
     out = []
     for sym in syms:
@@ -7087,7 +7197,7 @@ def _with_retry(fn, *, attempts=3, base_delay=0.5, sleep=time.sleep, stop=None):
     raise last if last is not None else BrokerTransientError("operation cancelled")
 
 
-STRATEGY_TIMEFRAME_SECONDS = {"scalp": 300, "scalp_money": 300, "day": 3600, "swing": 14400}
+STRATEGY_TIMEFRAME_SECONDS = {"scalp": 300, "scalp_money": 300, "day": 3600, "swing": 14400, "cash": 900}
 ACCOUNT_SETTING_DEFAULTS = {
     "mode": "scalp", "risk_per_trade": 0.005, "max_positions": 1, "daily_loss_limit_pct": 5.0,
     "symbol_cooldown_seconds": 180, "currency_exposure_cap_pct": 2.0,
@@ -7095,7 +7205,7 @@ ACCOUNT_SETTING_DEFAULTS = {
     "stop_loss_atr": 2.0, "take_profit_atr": 3.0, "learning_direction_override": True,
     "adaptive_learning": True, "structure_confirmation": False, "whitelist": ["EURUSD", "GBPUSD", "XAUUSD"],
     # Per-strategy open-position caps (1–10 each). Account hard ceiling remains HARD_MAX_OPEN_POSITIONS.
-    "strategy_max_positions": {"scalp": 2, "day": 2, "swing": 2, "scalp_money": 2},
+    "strategy_max_positions": {"scalp": 2, "day": 2, "swing": 2, "scalp_money": 2, "cash": 2},
     "strategy_profiles": {},
 }
 
@@ -7104,7 +7214,7 @@ def _clamp_strategy_max_positions(raw):
     defaults = dict(ACCOUNT_SETTING_DEFAULTS["strategy_max_positions"])
     src = raw if isinstance(raw, dict) else {}
     out = {}
-    for name in ("scalp", "day", "swing", "scalp_money"):
+    for name in ("scalp", "day", "swing", "scalp_money", "cash"):
         try:
             n = int(src.get(name, defaults.get(name, 2)))
         except (TypeError, ValueError, OverflowError):
@@ -7226,7 +7336,7 @@ class AccountEngine:
         self._thread = None
         self._cycle_lock = threading.Lock()
         self._order_lock = threading.Lock()       # serializes the final risk check + broker submission
-        # All four strategy workers share one verified instrument universe per cycle.
+        # All five strategy workers share one verified instrument universe per cycle.
         # This avoids four concurrent Exness instrument-list/conditions sweeps.
         self._discovery_lock = threading.Lock()
         self._cycle_symbols = None
@@ -7243,9 +7353,13 @@ class AccountEngine:
         self._discovery_checked = 0
         self._scan_symbol = None; self._scan_day = None; self._scan_offset = 0
         self._scalp_scan_offset = 0
+        self._cash_scan_offset = 0
         self._entries_blocked = ""                 # reason entries are blocked this cycle ('' = open)
         self._gate_state = {}                      # last learning-gate verdict per strategy (log on change)
         self.learning = LearningScope(self.user_id, self.account_label)
+        cash_meta = self.db.get_broker_account_meta(self.user_id, self.account_label) or {}
+        self.cash_learning = LearningScope(self.user_id, self.account_label, strategy="cash",
+                                           environment=cash_meta.get("account_mode", "unknown"))
         self.state.setdefault("positions", []); self.state.setdefault("running", False)
         self.state.setdefault("cycles", 0)
         self.state.setdefault("strategy_running", {name: False for name in STRATEGY_TIMEFRAME_SECONDS})
@@ -7253,7 +7367,7 @@ class AccountEngine:
 
     # ---------------- lifecycle ----------------
     def start(self, strategy=None):
-        """Start the account supervisor and enable one strategy or all four strategy workers."""
+        """Start the account supervisor and enable one strategy or all five strategy workers."""
         allowed = tuple(STRATEGY_TIMEFRAME_SECONDS)
         if strategy is not None and str(strategy).lower() not in allowed:
             raise EngineStartRefused("Unknown strategy")
@@ -7493,7 +7607,7 @@ class AccountEngine:
                     status["scan_stage"] = "error"
                     status["scan_completed_at"] = int(self._clock())
                     self.state["last_error"] = status["last_error"]
-            with ThreadPoolExecutor(max_workers=min(4, len(active_names)),
+            with ThreadPoolExecutor(max_workers=min(5, len(active_names)),
                                     thread_name_prefix=f"strategy-{self.user_id}-{self.account_label}") as pool:
                 futures = {pool.submit(run_strategy, name): name for name in active_names}
                 for future in as_completed(futures):
@@ -7671,7 +7785,13 @@ class AccountEngine:
         self.db.append_trade(self.user_id, trade, self.account_label)
         if realized is not None:
             try:
-                _al_record_closed_trade(self.learning, trade)
+                _al_record_closed_trade(self.cash_learning if str(trade.get("strategy", "")).lower() == "cash" else self.learning, trade)
+                if str(trade.get("strategy", "")).lower() == "cash":
+                    self.db.record_cash_learning(self.user_id, self.account_label, self.state.get("account_mode", "demo"),
+                        "verified_trade_close", {"symbol": trade.get("symbol"), "side": trade.get("side"),
+                        "pnl": trade.get("pnl"), "r_multiple": trade.get("r_multiple"),
+                        "holding_seconds": max(0, int(self._clock()-float(p.get("opened_at",self._clock()) or self._clock()))),
+                        "setup_type": trade.get("setup_type"), "reason": trade.get("reason")})
             except Exception as exc:
                 self.state["last_learning_error"] = type(exc).__name__
         return None
@@ -7765,12 +7885,110 @@ class AccountEngine:
                 self.state["last_management_error"] = "Scalp Money basket check failed: " + _redact_diagnostic_text(exc)
         return closing_ids, changed
 
+
+    def _manage_cash_baskets(self, positions, broker_by_id, equity):
+        """Manage CASH baskets only; broker position snapshots confirm each close."""
+        groups, closing_ids, changed = defaultdict(list), set(), False
+        for p in positions:
+            if str(p.get("strategy","")).lower() != "cash" or p.get("pending_close"): continue
+            if not p.get("basket_id") and str(p.get("side","")).lower() in ("buy","sell"):
+                opened = _fin(p.get("opened_at"), self._clock()) or self._clock()
+                p["basket_id"] = f"cash:{str(p.get('symbol','')).upper()}:{str(p.get('side')).lower()}"
+                p["basket_created_at"] = opened
+                p["basket_tp_rr"] = _fin(p.get("basket_tp_rr"),1.5) or 1.5
+                p["basket_max_loss_pct"] = _fin(p.get("basket_max_loss_pct"),2.0) or 2.0
+                changed = True
+            if p.get("basket_id"): groups[str(p["basket_id"])].append(p)
+        fx = _fin(self.state.get("account_currency_to_usd"),1.0) or 1.0
+        for basket_id,members in groups.items():
+            live=[p for p in members if str(p.get("id")) in broker_by_id]
+            if not live: continue
+            try:
+                starts=[_fin(p.get("basket_created_at") or p.get("opened_at")) for p in live]
+                starts=[x for x in starts if x and x>0]
+                holds=[int(p.get("max_hold_seconds") or 0) for p in live if int(p.get("max_hold_seconds") or 0)>0]
+                expired=bool(starts and holds and self._clock()-min(starts)>=min(holds))
+                floating=0.0
+                for p in live:
+                    row=broker_by_id[str(p.get("id"))]
+                    if any(row.get(k) is not None for k in ("profit","swap","commission")):
+                        member_pnl = sum(_fin(row.get(k),0.0) or 0.0 for k in ("profit","swap","commission"))*fx
+                    else:
+                        tick=self.client.get_tick(str(p["symbol"]))
+                        price=float(tick["bid"] if str(p.get("side")).lower()=="buy" else tick["ask"])
+                        member_pnl = pnl_usd(self.client,p["symbol"],p["side"],float(p["entry"]),price,float(p["lots"]))
+                    floating += member_pnl
+                    if abs(float(p.get("pnl",0.0) or 0.0)-member_pnl) > 0.0001:
+                        p["pnl"] = round(member_pnl,4)
+                        changed = True
+                risk=sum(max(0.0,_fin(p.get("risk_usd"),0.0) or 0.0) for p in live)
+                tp_rr=_fin(live[0].get("basket_tp_rr"),1.5) or 1.5
+                max_loss=equity*(_fin(live[0].get("basket_max_loss_pct"),2.0) or 2.0)/100.0
+                take=floating>=risk*tp_rr and risk>0
+                loss=floating<=-max_loss and max_loss>0
+                invalid=False
+                try:
+                    bars=cached(self.client,str(live[0]["symbol"]),"M15",70); c=[float(x["close"]) for x in bars]
+                    if len(c)>=55:
+                        ef,es=ema(c,20),ema(c,50); side=str(live[0].get("side","")).lower()
+                        invalid=(side=="buy" and ef<es) or (side=="sell" and ef>es)
+                except Exception: pass
+                closing=any(p.get("basket_closing") for p in live)
+                total_volume = sum(float(p.get("lots",0) or 0) for p in live)
+                weighted_entry = (sum(float(p.get("entry",0) or 0)*float(p.get("lots",0) or 0) for p in live)/total_volume) if total_volume>0 else 0.0
+                basket_symbol = str(live[0]["symbol"]).upper()
+                basket_side = str(live[0]["side"]).lower()
+                direction_sign = 1.0 if basket_side == "buy" else -1.0
+                currency_exposure = {}
+                if len(basket_symbol)==6 and basket_symbol.isalpha() and basket_symbol[:3] in _CASH_FX_CODES and basket_symbol[3:] in _CASH_FX_CODES:
+                    currency_exposure[basket_symbol[:3]] = round(total_volume*direction_sign,4)
+                    currency_exposure[basket_symbol[3:]] = round(-total_volume*direction_sign,4)
+                else:
+                    currency_exposure[basket_symbol] = round(total_volume*direction_sign,4)
+                summary={"basket_id":basket_id,"symbol":basket_symbol,"instruments":[basket_symbol],"side":basket_side,
+                    "positions":len(live),"volume":round(total_volume,4),"average_entry_price":round(weighted_entry,8),
+                    "currency_exposure_lots":currency_exposure,
+                    "floating_pnl":round(floating,4),"risk_usd":round(risk,4),
+                    "age_seconds":int(self._clock()-min(starts)) if starts else 0,"status":"open"}
+                if not (closing or expired or take or loss or invalid):
+                    with contextlib.suppress(Exception): self.db.upsert_cash_basket(self.user_id,summary,self.account_label)
+                    continue
+                reason=("CASH basket maximum holding time" if expired else "CASH basket maximum loss" if loss else
+                        "CASH basket market invalidation" if invalid else "CASH basket take profit" if take else "CASH basket close retry")
+                close_pending = False
+                for p in live:
+                    pid=str(p.get("id")); closing_ids.add(pid); p["basket_closing"]=True; changed=True
+                    try:
+                        self.client.close_position(pid,idempotency_key="cash-basket-"+hashlib.sha256((basket_id+pid).encode()).hexdigest()[:24])
+                        fresh=self.client.get_positions()
+                        if any(str(x.get("position_id",x.get("id"))) == pid for x in fresh if isinstance(x,dict)):
+                            p["basket_close_error"]="Broker still reports position open after close request"
+                            self.state["last_management_error"]=p["basket_close_error"]
+                            close_pending = True
+                        else:
+                            p["basket_close_confirmed_at"]=int(self._clock())
+                            self._record_management(p,reason,basket_id=basket_id,basket_pnl=round(floating,4),basket_risk=round(risk,4))
+                    except Exception as exc:
+                        close_pending = True
+                        p["basket_close_error"]=_redact_diagnostic_text(exc); self.state["last_management_error"]=p["basket_close_error"]
+                summary.update(status="closing" if close_pending else "closed",floating_pnl=round(floating,4),close_reason=reason)
+                with contextlib.suppress(Exception): self.db.upsert_cash_basket(self.user_id,summary,self.account_label)
+                with contextlib.suppress(Exception):
+                    self.db.record_cash_learning(self.user_id,self.account_label,self.state.get("account_mode","demo"),
+                        "basket_exit_decision",{"basket_id":basket_id,"symbol":live[0]["symbol"],"pnl":round(floating,4),"risk_usd":round(risk,4),"reason":reason})
+            except Exception as exc:
+                self.state["last_management_error"]="CASH basket management failed: "+_redact_diagnostic_text(exc)
+        return closing_ids,changed
+
     def _manage(self, positions, broker_positions, equity):
         broker_by_id = {str(p.get("position_id", p.get("id"))): p for p in broker_positions}
         closing_ids, basket_changed = self._manage_scalp_money_baskets(positions, broker_by_id)
+        cash_closing_ids, cash_changed = self._manage_cash_baskets(positions, broker_by_id, equity)
+        closing_ids |= cash_closing_ids
+        basket_changed = basket_changed or cash_changed
         out = []
         for p in positions:
-            if p.get("pending_close") or self._stop.is_set() or str(p.get("id")) in closing_ids:
+            if p.get("pending_close") or self._stop.is_set() or str(p.get("id")) in closing_ids or (str(p.get("strategy", "")).lower() == "cash" and p.get("basket_id")):
                 out.append(p); continue
             item = broker_by_id.get(str(p.get("id")))
             if item is None:
@@ -8004,7 +8222,7 @@ class AccountEngine:
         if mode not in STRATEGY_TIMEFRAME_SECONDS: return
         strategy_settings = dict(raw_settings or {})
         strategy_settings["mode"] = mode
-        settings = normalize_account_settings(strategy_settings)
+        settings = account_settings_for_strategy(strategy_settings, mode) if mode == "cash" else normalize_account_settings(strategy_settings)
         mode = settings["mode"]
         if not self.state.get("strategy_running", {}).get(mode, False):
             return
@@ -8023,16 +8241,17 @@ class AccountEngine:
         status["scan_stage"] = "checking_strategy_gate"
         held = {str(p.get("symbol", "")).upper() for p in positions
                 if not p.get("pending_close")
-                and (mode != "scalp_money" or str(p.get("strategy", "scalp")).lower() != "scalp_money")}
+                and not (mode in ("scalp_money", "cash") and str(p.get("strategy", "scalp")).lower() == mode)}
         gate_started = time.monotonic()
         status["gate_check_started_at"] = int(self._clock())
-        allowed, reason, detail = _al_strategy_gate(self.learning, mode)
+        learning_scope = self.cash_learning if mode == "cash" else self.learning
+        allowed, reason, detail = _al_strategy_gate(learning_scope, mode)
         status["gate_check_completed_at"] = int(self._clock())
         status["gate_check_duration_ms"] = round((time.monotonic() - gate_started) * 1000, 1)
         status["learning_gate_status"] = str((detail or {}).get("status", "UNKNOWN"))
         if self._gate_state.get(mode) != allowed:
             self._gate_state[mode] = allowed
-            self.db.record_learning_decision(self.user_id, self.learning.learning_label, "strategy_gate_allow" if allowed else "strategy_gate_pause",
+            self.db.record_learning_decision(self.user_id, learning_scope.learning_label, "strategy_gate_allow" if allowed else "strategy_gate_pause",
                                              mode, None, {"reason": reason, **{k: v for k, v in detail.items() if k in ("status", "sample")}})
         if not allowed:
             self.state["last_learning_guard"] = reason
@@ -8142,6 +8361,27 @@ class AccountEngine:
                     sig = safely(scalp_money_sig, self.client, symbol, stage)
                     if sig: signals.append(sig)
                 signals.sort(key=lambda x: float(x.get("quality_score", 0)), reverse=True)
+        elif mode == "cash":
+            foreign_held = {str(p.get("symbol", "")).upper() for p in positions
+                            if not p.get("pending_close") and str(p.get("strategy", "scalp")).lower() != "cash"}
+            pool = [x for x in symbols if x not in foreign_held and cash_category_allowed(self.client, x, settings)]
+            if pool:
+                batch_size = max(4, min(16, int(settings.get("cash_scan_batch_size", 12) or 12)))
+                offset = self._cash_scan_offset % len(pool)
+                batch = (pool[offset:] + pool[:offset])[:batch_size]
+                self._cash_scan_offset = (offset + len(batch)) % len(pool)
+                strength_map = cash_currency_strength(self.client, batch)
+                status["currency_strength"] = {k: round(v, 5) for k, v in strength_map.items()}
+                status["currency_strength_updated_at"] = int(self._clock())
+                cash_positions = [p for p in positions if str(p.get("strategy", "")).lower() == "cash" and not p.get("pending_close")]
+                for symbol in batch:
+                    if self._stop.is_set(): break
+                    sig = safely(cash_sig, self.client, symbol, strength_map, cash_positions, settings, equity)
+                    if sig: signals.append(sig)
+                signals.sort(key=lambda x: float(x.get("quality_score", 0) or 0), reverse=True)
+                status["scanner_batch"] = list(batch)
+            else:
+                status["scanner_batch"] = []
         elif mode == "swing":
             # Swing trades only symbols explicitly saved in this account's Swing watchlist.
             swing_watchlist = settings.get("swing_watchlist", [])
@@ -8160,7 +8400,7 @@ class AccountEngine:
         status["signals_found"] = len(signals)
         status["scan_stage"] = "evaluating_signals" if signals else "no_signal"
         status["candidate_symbols"] = (len(universe) if mode == "scalp" else
-                                       len(pool) if mode == "scalp_money" else
+                                       len(pool) if mode in ("scalp_money", "cash") else
                                        len(swing_symbols) if mode == "swing" else len(day_symbols))
         for sig in signals:
             if self._stop.is_set() or not self.state.get("strategy_running", {}).get(mode, False):
@@ -8187,6 +8427,12 @@ class AccountEngine:
             }
             outcome = self._try_open(sig, settings, equity, start, today)
             if outcome:
+                if mode == "cash":
+                    with contextlib.suppress(Exception):
+                        self.db.record_cash_learning(self.user_id, self.account_label, check.mode,
+                            "entry_rejected", {"symbol": sig.get("symbol"), "side": sig.get("side"),
+                            "reason": outcome.get("reason"), "quality_score": sig.get("quality_score"),
+                            "grid_level": sig.get("grid_level"), "grid_spacing": sig.get("grid_spacing")})
                 self.state["last_entry_rejection"] = outcome
                 status["last_entry_rejection"] = outcome
                 reason = str(outcome.get("reason") or "unspecified rejection")
@@ -8233,19 +8479,20 @@ class AccountEngine:
         original_side = str(sig["side"]).lower()
         session = adaptive_session_utc()
         # Adaptive learning is on by default for every strategy (direction + context + gates).
+        learning_scope = self.cash_learning if strategy == "cash" else self.learning
         learning_on = settings.get("adaptive_learning") is not False
         if learning_on and settings.get("learning_direction_override") is not False:
-            decision = _al_direction_decision(self.learning, strategy, symbol, session, sig.get("setup_type", "general"), original_side)
+            decision = _al_direction_decision(learning_scope, strategy, symbol, session, sig.get("setup_type", "general"), original_side)
             if decision.get("changed"):
-                self.db.record_learning_decision(self.user_id, self.learning.learning_label, "direction_override", strategy, symbol,
+                self.db.record_learning_decision(self.user_id, learning_scope.learning_label, "direction_override", strategy, symbol,
                                                  {k: decision.get(k) for k in ("original_side", "side", "status", "reason")})
             sig["side"] = decision.get("side", original_side)
             sig["direction_learning"] = decision
         sig["original_signal_side"] = original_side
         side = sig["side"]
-        ok_ctx, ctx_reason = _al_should_allow_context(self.learning, strategy, symbol, session, side)
+        ok_ctx, ctx_reason = _al_should_allow_context(learning_scope, strategy, symbol, session, side)
         if not ok_ctx:
-            self.db.record_learning_decision(self.user_id, self.learning.learning_label, "context_block", strategy, symbol, {"reason": ctx_reason})
+            self.db.record_learning_decision(self.user_id, learning_scope.learning_label, "context_block", strategy, symbol, {"reason": ctx_reason})
             return self._reject(sig, ctx_reason)
         if not cache_instrument_conditions(self.client, symbol, force=True):
             return self._reject(sig, "instrument metadata is unavailable or unsupported")
@@ -8318,8 +8565,16 @@ class AccountEngine:
         positions = self.db.list_positions(self.user_id, self.account_label)
         same_symbol = [p for p in positions
                        if str(p.get("symbol", "")).upper() == symbol and not p.get("pending_close")]
-        if strategy != "scalp_money" and same_symbol:
+        if strategy not in ("scalp_money", "cash") and same_symbol:
             return self._reject(sig, "a position is already open on this symbol")
+        if strategy == "cash":
+            conflicting = [p for p in same_symbol if str(p.get("strategy", "scalp")).lower() != "cash"
+                           or str(p.get("side", "")).lower() != str(side).lower()]
+            if conflicting:
+                return self._reject(sig, "CASH basket cannot mix strategies or opposite directions")
+            signal_id = sig.get("signal_id")
+            if signal_id and any(p.get("signal_id") == signal_id for p in same_symbol):
+                return self._reject(sig, "this CASH candle signal has already been used")
         if strategy == "scalp_money":
             conflicting = [p for p in same_symbol
                            if str(p.get("strategy", "scalp")).lower() != "scalp_money"
@@ -8340,6 +8595,13 @@ class AccountEngine:
             spread["spread_target_pct"], sig.get("strength", 0.0)
         )
         requested = RiskManager.clamp_risk_fraction(base_risk * min(1.0, factor))
+        if strategy == "cash":
+            cash_basket = [p for p in positions if str(p.get("strategy", "")).lower() == "cash"
+                           and str(p.get("basket_id") or "") == str(sig.get("basket_id") or "")]
+            used_basket_risk = sum(max(0.0, _fin(p.get("risk_usd"), 0.0) or 0.0) for p in cash_basket)
+            max_basket_risk = equity * float(settings.get("cash_max_basket_risk_pct", 3.0)) / 100.0
+            if used_basket_risk + requested * equity > max_basket_risk + 1e-8:
+                return self._reject(sig, "CASH basket risk cap would be exceeded")
         daily = self.db.get_daily_risk(self.user_id, today, self.account_label) or {}
         control = self.db.get_account_control(self.user_id, self.account_label)
         max_open = strategy_max_positions_for(settings, strategy)
@@ -8455,7 +8717,8 @@ class AccountEngine:
                 return self._reject(sig, f"duplicate order prevented (intent {row['status']})")
             stage = str(sig.get("stage", "A")).upper()
             stage_cfg = SCALP_MONEY_STAGES.get(stage, SCALP_MONEY_STAGES["A"])
-            basket_id = f"scalp_money:{symbol}:{side}" if strategy == "scalp_money" else None
+            basket_id = (f"scalp_money:{symbol}:{side}" if strategy == "scalp_money" else
+                         str(sig.get("basket_id") or f"cash:{symbol}:{side}") if strategy == "cash" else None)
             basket_members = [p for p in stored if p.get("basket_id") == basket_id] if basket_id else []
             basket_starts = [_fin(p.get("basket_created_at") or p.get("opened_at")) for p in basket_members]
             basket_starts = [value for value in basket_starts if value is not None and value > 0]
@@ -8467,11 +8730,16 @@ class AccountEngine:
                     "partial_taken": False, "break_even_moved": False, "trailing_stop_active": False,
                     "opened_at": opened_at, "pnl": 0.0,
                     "basket_id": basket_id,
-                    "basket_tp_rr": _fin(settings.get("basket_tp_rr"), 1.0) if strategy == "scalp_money" else None,
+                    "basket_tp_rr": _fin(settings.get("basket_tp_rr"), 1.0) if strategy == "scalp_money" else _fin(settings.get("cash_basket_tp_rr"), 1.5) if strategy == "cash" else None,
                     "basket_created_at": min(basket_starts) if basket_starts else (opened_at if strategy == "scalp_money" else None),
                     "max_hold_seconds": int(stage_cfg.get("max_hold_minutes", 60)) * 60 if strategy == "scalp_money" else 0,
                     "signal_id": sig.get("signal_id") if strategy == "scalp_money" else None,
-                    "stage": stage if strategy == "scalp_money" else None}
+                    "stage": stage if strategy == "scalp_money" else None,
+                    "cash_grid_level": int(sig.get("grid_level", len(basket_members))) if strategy == "cash" else None,
+                    "cash_grid_spacing": _fin(sig.get("grid_spacing")) if strategy == "cash" else None,
+                    "cash_strength_snapshot": sig.get("currency_strength") if strategy == "cash" else None,
+                    "basket_max_loss_pct": float(settings.get("cash_max_basket_loss_pct", 2.0)) if strategy == "cash" else None,
+                    "max_hold_seconds": int(float(settings.get("cash_max_hold_minutes", 240)) * 60) if strategy == "cash" else int(stage_cfg.get("max_hold_minutes", 60)) * 60 if strategy == "scalp_money" else 0}
             self.db.update_order_intent(self.user_id, self.account_label, key, "submitted", detail=json.dumps(plan, default=str))
             try:
                 result = self.client.place_order(symbol, side, lots, sl, tp, idempotency_key=key)
@@ -8491,6 +8759,24 @@ class AccountEngine:
             self.db.update_order_intent(self.user_id, self.account_label, key, "unknown", detail=json.dumps(plan, default=str))
             return self._reject(sig, "broker did not return a trackable position; waiting for reconciliation")
         item = result.get("position") if isinstance(result.get("position"), dict) else {}
+        if str(plan.get("strategy", "")).lower() == "cash":
+            # CASH is not marked filled until a fresh broker position snapshot contains the
+            # returned position ID. Unknown outcomes remain unresolved and are reconciled later.
+            try:
+                broker_snapshot = self.client.get_positions()
+                confirmed_row = next((x for x in broker_snapshot if isinstance(x, dict)
+                    and str(x.get("position_id", x.get("id"))) == str(broker_id)), None)
+            except Exception as verify_error:
+                self.db.update_order_intent(self.user_id, self.account_label, key, "unknown",
+                    position_id=str(broker_id), detail=json.dumps(plan, default=str))
+                self.state["unresolved_order"] = key
+                return self._reject(sig, "CASH order returned an ID but broker confirmation is unavailable: " + _redact_diagnostic_text(verify_error))
+            if not isinstance(confirmed_row, dict):
+                self.db.update_order_intent(self.user_id, self.account_label, key, "unknown",
+                    position_id=str(broker_id), detail=json.dumps(plan, default=str))
+                self.state["unresolved_order"] = key
+                return self._reject(sig, "CASH order is awaiting broker position confirmation; reconciliation will retry")
+            item = confirmed_row
         filled = _fin(item.get("volume"), lots)
         if filled > lots + 1e-8:                                   # more than ordered: close it and stop
             try: self.client.close_position(str(broker_id), idempotency_key=f"over-{key}")
@@ -8527,6 +8813,27 @@ class AccountEngine:
             position["risk"] = real_risk_usd / equity if equity > 0 else position.get("risk")
         position["slippage_atr_pct"] = slippage_pct
         stored = self.db.list_positions(self.user_id, self.account_label)
+        if str(plan.get("strategy", "")).lower() == "cash" and real_risk_usd is not None:
+            basket_id = str(plan.get("basket_id") or "")
+            existing_basket_risk = sum(max(0.0, _fin(x.get("risk_usd"),0.0) or 0.0) for x in stored
+                if str(x.get("strategy","")).lower()=="cash" and str(x.get("basket_id") or "")==basket_id)
+            basket_cap = equity * float(settings.get("cash_max_basket_risk_pct",3.0)) / 100.0
+            if existing_basket_risk + real_risk_usd > basket_cap + 1e-8:
+                try:
+                    self.client.close_position(str(broker_id), idempotency_key=f"cash-risk-cap-{key}")
+                    fresh = self.client.get_positions()
+                    if any(str(x.get("position_id",x.get("id"))) == str(broker_id) for x in fresh if isinstance(x,dict)):
+                        raise RuntimeError("broker still reports the over-cap CASH fill open")
+                    self.db.update_order_intent(self.user_id,self.account_label,key,"failed",
+                        position_id=str(broker_id),detail="CASH basket risk cap exceeded after broker fill")
+                    return self._reject(sig,"CASH fill was closed because actual broker fill risk exceeded the basket risk cap")
+                except Exception as close_error:
+                    self.db.update_order_intent(self.user_id,self.account_label,key,"unknown",
+                        position_id=str(broker_id),detail=json.dumps(plan,default=str))
+                    self.state["unresolved_order"] = key
+                    self.state.setdefault("strategy_status",{}).setdefault("cash",{})["last_error"] = "Over-cap CASH fill close is unresolved: "+_redact_diagnostic_text(close_error)
+                    self._entries_blocked = self._entries_blocked or "unresolved CASH over-cap fill; reconcile broker position before new entries"
+                    return self._reject(sig,"CASH over-cap fill is unresolved; entries remain blocked until broker reconciliation confirms its state")
         stored.append(position)
         try:
             self.db.replace_positions(self.user_id, stored, self.account_label)
@@ -8545,6 +8852,13 @@ class AccountEngine:
         self.state["positions"] = stored
         strategy_status = self.state.setdefault("strategy_status", {}).setdefault(str(plan.get("strategy", "")).lower(), {})
         strategy_status["entry_fills_confirmed"] = int(strategy_status.get("entry_fills_confirmed", 0) or 0) + 1
+        if str(plan.get("strategy", "")).lower() == "cash":
+            with contextlib.suppress(Exception):
+                self.db.record_cash_learning(self.user_id, self.account_label, self.state.get("account_mode", "demo"),
+                    "entry_fill", {"symbol": symbol, "side": side, "basket_id": plan.get("basket_id"),
+                    "lots": float(filled), "risk_usd": float(position.get("risk_usd", 0) or 0),
+                    "grid_level": plan.get("cash_grid_level"), "grid_spacing": plan.get("cash_grid_spacing"),
+                    "currency_strength": plan.get("cash_strength_snapshot"), "quality_score": sig.get("quality_score")})
         strategy_status["last_entry_result"] = {
             "status": "broker_fill_confirmed",
             "symbol": symbol,
@@ -9688,11 +10002,85 @@ async def multi_account_performance(account_label: str, request: Request):
 
 @app.get("/api/accounts/{account_label}/learning")
 async def multi_account_learning(account_label: str, request: Request):
-    user, label, _meta = _owned_account(request, account_label)
+    user, label, meta = _owned_account(request, account_label)
     scope = LearningScope(user["id"], label)
-    return {"status": _al_get_status(scope, _al_DEFAULTS), "scorecard": _al_scorecard(scope),
-            "learning_scope": "shared_across_this_users_demo_and_real_accounts",
-            "decisions": app_database.list_learning_decisions(user["id"], scope.learning_label)}
+    cash_scope = LearningScope(user["id"], label, strategy="cash", environment=meta.get("account_mode"))
+    normal = _al_get_status(scope, _al_DEFAULTS)
+    cash_status = _al_get_status(cash_scope, _al_DEFAULTS)
+    normal["strategies"]["cash"] = cash_status["strategies"]["cash"]
+    normal["scorecard"]["cash"] = _al_scorecard(cash_scope)["cash"]
+    normal["learning_scopes"] = {"existing_strategies": "user_shared_demo_real", "cash": "cash_account_scoped"}
+    normal["cash_decisions"] = app_database.list_learning_decisions(user["id"], cash_scope.learning_label)
+    return normal
+
+
+@app.get("/api/accounts/{account_label}/cash")
+async def multi_cash_status(account_label: str, request: Request):
+    user, label, _meta = _owned_account(request, account_label)
+    positions = [p for p in app_database.list_positions(user["id"], label)
+                 if str(p.get("strategy", "")).lower() == "cash" and not p.get("pending_close")]
+    groups = defaultdict(list)
+    for p in positions:
+        groups[str(p.get("basket_id") or f"cash:{p.get('symbol')}:{p.get('side')}")].append(p)
+    runtime = _MULTI_RUNTIMES.peek(user["id"], label)
+    state = _public_state(runtime.state) if runtime else {}
+    status = (state.get("strategy_status") or {}).get("cash", {})
+    all_cash_trades = [t for t in app_database.list_trades(user["id"], account_label=label)
+                       if str(t.get("strategy", "")).lower() == "cash"]
+    trades = [t for t in all_cash_trades if t.get("pnl_status") == VERIFIED_PNL]
+    wins = [t for t in trades if float(t.get("pnl", 0) or 0) > 0]
+    gross_loss = sum(abs(float(t.get("pnl", 0) or 0)) for t in trades if float(t.get("pnl", 0) or 0) < 0)
+    realized = sum(float(t.get("pnl", 0) or 0) for t in trades)
+    cash_scope = LearningScope(user["id"], label, strategy="cash", environment=_meta.get("account_mode"))
+    score = _al_scorecard(cash_scope).get("cash", {})
+    baskets = app_database.list_cash_baskets(user["id"], label)
+    result = {"strategy": "cash", "running": bool((state.get("strategy_running") or {}).get("cash")),
+        "status": status, "positions": positions, "open_baskets": len(groups),
+        "floating_pnl": sum(float(p.get("pnl", p.get("unrealized_pnl", 0)) or 0) for p in positions),
+        "realized_pnl": round(realized, 4), "win_rate_pct": round(100*len(wins)/len(trades), 2) if trades else None,
+        "profit_factor": round(sum(max(0,float(t.get("pnl",0) or 0)) for t in trades)/gross_loss, 3) if gross_loss>0 else None,
+        "trades": trades[:20], "learning": score, "baskets": baskets,
+        "max_drawdown": (score.get("money") or {}).get("max_drawdown"),
+        "errors": status.get("last_error") or status.get("last_signal_error") or ""}
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with contextlib.suppress(Exception):
+        app_database.save_cash_performance(user["id"], label, today, {
+            "realized_pnl": result["realized_pnl"], "floating_pnl": result["floating_pnl"],
+            "positions": len(positions), "baskets": len(groups), "win_rate_pct": result["win_rate_pct"],
+            "profit_factor": result["profit_factor"]})
+    result["performance_history"] = app_database.list_cash_performance(user["id"], label, 90)
+    return result
+
+@app.post("/api/accounts/{account_label}/cash/baskets/{basket_id}/close")
+async def multi_cash_close_basket(account_label: str, basket_id: str, request: Request):
+    user, label, _meta = _owned_account(request, account_label)
+    wanted = str(basket_id or "").strip()
+    if not wanted or len(wanted) > 160:
+        raise HTTPException(400, "Invalid CASH basket id")
+    runtime = _MULTI_RUNTIMES.get(user["id"], label)
+    positions = [p for p in app_database.list_positions(user["id"], label)
+                 if str(p.get("strategy", "")).lower() == "cash" and str(p.get("basket_id") or "") == wanted
+                 and not p.get("pending_close")]
+    if not positions:
+        raise HTTPException(404, "No open CASH positions were found in this basket")
+    closed, pending = [], []
+    with runtime.engine._order_lock:
+        for p in positions:
+            pid = str(p.get("id") or "")
+            if not pid: continue
+            try:
+                runtime.client.close_position(pid, idempotency_key="cash-manual-"+hashlib.sha256((wanted+pid).encode()).hexdigest()[:24])
+                fresh = runtime.client.get_positions()
+                if any(str(x.get("position_id", x.get("id"))) == pid for x in fresh if isinstance(x, dict)):
+                    pending.append(pid)
+                else:
+                    closed.append(pid)
+            except Exception as exc:
+                pending.append({"position_id": pid, "error": _redact_diagnostic_text(exc)})
+    app_database.upsert_cash_basket(user["id"], {"basket_id": wanted, "symbol": positions[0].get("symbol"),
+        "side": positions[0].get("side"), "status": "closed" if not pending else "closing",
+        "close_reason": "manual basket close", "confirmed_closed_ids": closed}, label)
+    return {"ok": not pending, "basket_id": wanted, "broker_confirmed_closed": closed, "pending_or_failed": pending}
 
 @app.put("/api/accounts/{account_label}/settings")
 async def multi_save_settings(account_label: str, r: MultiSettingsRequest, request: Request):
@@ -9706,13 +10094,21 @@ async def multi_save_settings(account_label: str, r: MultiSettingsRequest, reque
     settings = dict(r.settings)
     settings.pop("max_trades_per_day", None)
     previous = app_database.get_settings(user["id"], label) or {}
-    allowed_strategies = ("scalp", "day", "swing", "scalp_money")
+    allowed_strategies = ("scalp", "day", "swing", "scalp_money", "cash")
     profile_fields = {
         "risk_per_trade": (0.001, 0.10), "max_positions": (1, 10), "daily_loss_limit_pct": (0.1, 20.0),
         "symbol_cooldown_seconds": (0, 7200),
         "max_spread_atr_pct": (1, 100), "max_atr_ratio_pct": (110, 1000),
         "max_slippage_atr_pct": (1, 50), "stop_loss_atr": (0.5, 8),
         "take_profit_atr": (0.5, 12),
+        "cash_max_basket_risk_pct": (0.1, 10.0),
+        "cash_max_basket_loss_pct": (0.1, 10.0),
+        "cash_basket_tp_rr": (0.5, 5.0),
+        "cash_grid_sensitivity": (0.5, 3.0),
+        "cash_min_entry_quality": (40.0, 95.0),
+        "cash_max_hold_minutes": (15, 1440),
+        "cash_min_strength_gap": (0.0, 2.0),
+        "cash_scan_batch_size": (4, 16),
     }
     profiles = dict(previous.get("strategy_profiles") or {})
     incoming_profiles = settings.get("strategy_profiles", {})
@@ -9730,11 +10126,17 @@ async def multi_save_settings(account_label: str, r: MultiSettingsRequest, reque
                 if not math.isfinite(value) or not bounds[0] <= value <= bounds[1]:
                     raise HTTPException(400, f"{strategy_name} {field} must be between {bounds[0]} and {bounds[1]}")
                 profile[field] = int(value) if field in ("max_positions", "symbol_cooldown_seconds") else value
-        for field in ("adaptive_learning", "learning_direction_override", "structure_confirmation"):
+        for field in ("adaptive_learning", "learning_direction_override", "structure_confirmation", "cash_auto_basket_management"):
             if field in incoming:
                 if not isinstance(incoming[field], bool):
                     raise HTTPException(400, f"{field} must be true or false")
                 profile[field] = incoming[field]
+        if "cash_categories" in incoming:
+            allowed_categories = {"forex", "metals", "indices", "energies", "crypto", "other"}
+            cats = incoming["cash_categories"]
+            if not isinstance(cats, list) or not cats or len(cats) > 6 or any(str(x).lower() not in allowed_categories for x in cats):
+                raise HTTPException(400, "CASH categories must be a non-empty list of supported categories")
+            profile["cash_categories"] = list(dict.fromkeys(str(x).lower() for x in cats))
         profiles[strategy_name] = profile
     if incoming_profiles:
         settings["strategy_profiles"] = profiles
@@ -9769,8 +10171,8 @@ async def multi_save_settings(account_label: str, r: MultiSettingsRequest, reque
             caps[mode_hint] = count
         settings["strategy_max_positions"] = _clamp_strategy_max_positions(caps)
     mode = str(settings.get("mode", "scalp")).lower()
-    if mode not in ("scalp", "scalp_money", "swing", "day"):
-        raise HTTPException(400, "Choose a supported strategy mode: scalp, scalp_money, swing or day")
+    if mode not in ("scalp", "scalp_money", "swing", "day", "cash"):
+        raise HTTPException(400, "Choose a supported strategy mode: scalp, scalp_money, swing, day or cash")
     if mode == "scalp_money":
         stage = str(settings.get("scalp_money_stage", "A")).upper()
         if stage not in ("A", "B", "C"):
@@ -9842,6 +10244,7 @@ async def multi_save_settings(account_label: str, r: MultiSettingsRequest, reque
     settings["risk_per_trade"] = risk
     settings["max_positions"] = count
     app_database.save_settings(user["id"], settings, label)
+    app_database.save_cash_config(user["id"], dict((settings.get("strategy_profiles") or {}).get("cash") or {}), label)
     return {"ok": True, "settings": settings, "effective": normalize_account_settings(settings)}
 
 
@@ -11143,7 +11546,8 @@ _PORTAL_JS = r"""(function () {
       call(base + '/data').then(function (data) { if (selectedLabel() === label) { S.data = data; applyAccountData(data); } }).catch(function () {}),
       call(base + '/performance').then(function (perf) { if (selectedLabel() === label) applyPerformance(perf); }).catch(function () {}),
       call(base + '/learning').then(function (learn) { if (selectedLabel() === label) { applyLearning(learn); renderLearningCentre(learn); } }).catch(function () {}),
-      call(base + '/status').then(function (st) { if (selectedLabel() === label) applyStatus(st); }).catch(function () {})
+      call(base + '/status').then(function (st) { if (selectedLabel() === label) applyStatus(st); }).catch(function () {}),
+      call(base + '/cash').then(function (cash) { if (selectedLabel() === label) renderCashPanel(cash, label); }).catch(function () {})
     ];
     await Promise.allSettled(jobs);
   }
@@ -11248,7 +11652,7 @@ _PORTAL_JS = r"""(function () {
   function renderStrategyPerformance(learn) {
     var table=$('strategy-performance-table'),body=table&&table.querySelector('tbody');if(!body)return;
     body.innerHTML='';
-    var score=learn&&learn.scorecard||{},names=['scalp','day','swing','scalp_money'];
+    var score=learn&&learn.scorecard||{},names=['scalp','day','swing','scalp_money','cash'];
     names.forEach(function(name){
       var c=score[name]||{},m=c.r_metrics||{},label=name==='scalp_money'?'Scalp Money':name.charAt(0).toUpperCase()+name.slice(1);
       var evidence=c.weak?'Needs review':(m.sample?'Evidence available':'Collecting data');
@@ -11268,7 +11672,7 @@ _PORTAL_JS = r"""(function () {
     if (!root || !log) return;
     renderStrategyPerformance(learn);
     var status = learn && learn.status || {}, strategies = status.strategies || {};
-    var score = learn && learn.scorecard || {}, names = ['scalp','day','swing','scalp_money'];
+    var score = learn && learn.scorecard || {}, names = ['scalp','day','swing','scalp_money','cash'];
     root.innerHTML = '';
     names.forEach(function (name) {
       var st = strategies[name] || {}, card = score[name] || {}, m = card.r_metrics || {};
@@ -11337,12 +11741,58 @@ _PORTAL_JS = r"""(function () {
     } finally {S.scannerInFlight=false;}
   }
 
+
+  function renderCashPanel(data, label) {
+    if (!data) return;
+    var set=function(id,value){var el=$(id);if(el)el.textContent=value;};
+    set("cash-open-count",String((data.positions||[]).length));
+    set("cash-basket-count",String(data.open_baskets||0));
+    set("cash-floating",fmt(data.floating_pnl,2));
+    set("cash-realized",fmt(data.realized_pnl,2));
+    set("cash-win-rate",data.win_rate_pct==null?"—":fmt(data.win_rate_pct,1)+"%");
+    set("cash-pf",data.profit_factor==null?"—":fmt(data.profit_factor,2));
+    set("cash-max-dd",data.max_drawdown==null?"—":fmt(data.max_drawdown,2));
+    var st=data.status||{};
+    set("cash-scanner-status","Scanner: "+String(st.scan_stage||"waiting")+" · "+String(st.candidate_symbols||0)+" candidates · "+String(st.signals_found||0)+" signals · "+String(st.entry_attempts||0)+" attempts · "+String(st.entry_fills_confirmed||0)+" broker-confirmed fills");
+    var strength=st.currency_strength||{};
+    var keys=Object.keys(strength).sort(function(a,b){return Number(strength[b])-Number(strength[a]);}).slice(0,8);
+    set("cash-strength-status",keys.length?"Currency strength: "+keys.map(function(k){return k+" "+Number(strength[k]).toFixed(3);}).join(" · "):"Currency strength: collecting FX candle data.");
+    set("cash-learning-status","LEARNING · "+String((data.learning||{}).stored_trades||0)+" verified CASH closes");
+    set("cash-diagnostics",data.errors||st.last_error||st.last_signal_error||"No CASH strategy errors reported.");
+    var root=$("cash-basket-list");if(!root)return;root.innerHTML="";
+    var groups={};(data.positions||[]).forEach(function(p){var id=String(p.basket_id||("cash:"+p.symbol+":"+p.side));(groups[id]||(groups[id]=[])).push(p);});
+    var ids=Object.keys(groups);
+    if(!ids.length){root.appendChild(h("div",{"class":"empty",text:"No active CASH baskets."}));}
+    ids.forEach(function(id){
+      var members=groups[id],pnl=members.reduce(function(a,p){return a+Number(p.pnl||p.unrealized_pnl||0);},0);
+      var card=h("div",{"class":"panel",style:"margin-top:8px"},
+        h("div",{"class":"acct-head"},h("strong",{text:members[0].symbol+" · "+String(members[0].side||"").toUpperCase()}),
+          h("span",{"class":"muted",text:members.length+" positions · "+fmt(members.reduce(function(a,p){return a+Number(p.lots||0);},0),2)+" lots"})),
+        h("p",{"class":"muted",text:"Basket "+id+" · Floating P/L "+fmt(pnl,2)}),
+        h("button",{"class":"btn sm danger",type:"button",text:"Close CASH basket",onclick:async function(){
+          if(!confirm("Close only this CASH basket?"))return;
+          try{var result=await call("/api/accounts/"+encodeURIComponent(label)+"/cash/baskets/"+encodeURIComponent(id)+"/close","POST",{});
+            toast(result.ok?"CASH basket closed and broker-confirmed":"Close requested; broker still reports pending positions","warn");refreshAccountData();}
+          catch(e){toast(e.message,"err");}
+        }})
+      );root.appendChild(card);
+    });
+    var history=$("cash-trade-history");
+    if(history){history.innerHTML="";var trades=(data.trades||[]).slice(0,10);
+      if(!trades.length)history.appendChild(h("div",{"class":"empty",text:"No CASH trades recorded."}));
+      trades.forEach(function(t){history.appendChild(h("div",{"class":"log-item"},
+        h("strong",{text:String(t.symbol||"—")+" · "+String(t.side||"").toUpperCase()}),
+        h("span",{text:fmt(t.pnl,2)+" · "+String(t.reason||"Closed")})
+      ));});
+    }
+  }
+
   function applyStatus(st) {
     if (!st) return;
     if (st.settings) applyAccountData({ settings: st.settings });
     var active = st.strategy_running || (st.engine && st.engine.strategy_running) || {};
     var details = st.strategy_status || (st.engine && st.engine.strategy_status) || {};
-    ['scalp', 'day', 'swing', 'scalp_money'].forEach(function (name) {
+    ['scalp', 'day', 'swing', 'scalp_money', 'cash'].forEach(function (name) {
       var running = !!active[name];
       var detail = details[name] || {};
       var controlState = String(detail.control_state || (running ? 'running' : 'paused')).toLowerCase();
@@ -11352,9 +11802,9 @@ _PORTAL_JS = r"""(function () {
         el.className = running ? 'badge b-run' : (controlState === 'ended' ? 'badge b-stop' : 'muted');
       });
     });
-    var labels = ['Scalp', 'Day', 'Swing', 'Scalp Money'];
+    var labels = ['Scalp', 'Day', 'Swing', 'Scalp Money', 'CASH'];
     $('ov-strategy').textContent = labels.map(function (label, i) {
-      var key = ['scalp', 'day', 'swing', 'scalp_money'][i];
+      var key = ['scalp', 'day', 'swing', 'scalp_money', 'cash'][i];
       return label + ': ' + (active[key] ? 'RUNNING' : 'PAUSED');
     }).join(' · ');
   }
@@ -11623,7 +12073,11 @@ _PORTAL_JS = r"""(function () {
       symbol_cooldown_seconds: mode === "swing" ? 1200 : mode === "day" ? 600 : 180,
       stop_loss_atr: 2, take_profit_atr: 3, max_spread_atr_pct: 20,
       max_atr_ratio_pct: 250, max_slippage_atr_pct: 10, adaptive_learning: true,
-      learning_direction_override: true, structure_confirmation: false };
+      learning_direction_override: true, structure_confirmation: false,
+      cash_max_basket_risk_pct: 3, cash_max_basket_loss_pct: 2, cash_basket_tp_rr: 1.5,
+      cash_grid_sensitivity: 1.2, cash_min_entry_quality: 55, cash_max_hold_minutes: 240,
+      cash_min_strength_gap: 0.02, cash_scan_batch_size: 12,
+      cash_categories: ["forex","metals","indices","energies","crypto","other"] };
     Object.keys(p).forEach(function (k) { defaults[k] = p[k]; });
     var caps = (S.settings && S.settings.strategy_max_positions) || {};
     defaults.max_positions = p.max_positions != null ? p.max_positions : (caps[mode] || defaults.max_positions);
@@ -11692,6 +12146,13 @@ _PORTAL_JS = r"""(function () {
     $("sp-adaptive").checked = p.adaptive_learning !== false;
     $("sp-direction").checked = p.learning_direction_override !== false;
     $("sp-structure").checked = p.structure_confirmation === true;
+    var cashFields = $("sp-cash-settings"); if (cashFields) cashFields.style.display = mode === "cash" ? "grid" : "none";
+    var cashMap = {"sp-cash-basket-risk":p.cash_max_basket_risk_pct || 3,"sp-cash-basket-loss":p.cash_max_basket_loss_pct || 2,
+      "sp-cash-tp":p.cash_basket_tp_rr || 1.5,"sp-cash-grid":p.cash_grid_sensitivity || 1.2,
+      "sp-cash-quality":p.cash_min_entry_quality || 55,"sp-cash-hold":p.cash_max_hold_minutes || 240,
+      "sp-cash-strength":p.cash_min_strength_gap == null ? 0.02 : p.cash_min_strength_gap};
+    Object.keys(cashMap).forEach(function(id){if($(id))$(id).value=cashMap[id];});
+    if ($("sp-cash-categories")) $("sp-cash-categories").value = (p.cash_categories || ["forex","metals","indices","energies","crypto","other"]).join(",");
     var watchField = $("sp-swing-watchlist-field");
     if (watchField) watchField.style.display = mode === "swing" ? "block" : "none";
     S.swingWatchlist = Array.isArray(S.settings && S.settings.swing_watchlist) ?
@@ -11722,6 +12183,18 @@ _PORTAL_JS = r"""(function () {
       learning_direction_override: $("sp-direction").checked,
       structure_confirmation: $("sp-structure").checked
     };
+    if (mode === "cash") Object.assign(p, {
+      cash_max_basket_risk_pct:Number($("sp-cash-basket-risk").value),
+      cash_max_basket_loss_pct:Number($("sp-cash-basket-loss").value),
+      cash_basket_tp_rr:Number($("sp-cash-tp").value),
+      cash_grid_sensitivity:Number($("sp-cash-grid").value),
+      cash_min_entry_quality:Number($("sp-cash-quality").value),
+      cash_max_hold_minutes:Number($("sp-cash-hold").value),
+      cash_min_strength_gap:Number($("sp-cash-strength").value),
+      cash_scan_batch_size:12,
+      cash_categories:String($("sp-cash-categories").value||"").split(",").map(function(x){return x.trim().toLowerCase();}).filter(Boolean),
+      cash_auto_basket_management:true
+    });
     if (!isFinite(p.risk_per_trade) || p.risk_per_trade < 0.001 || p.risk_per_trade > 0.10 ||
         !Number.isInteger(p.max_positions) || p.max_positions < 1 || p.max_positions > 10 ||
         !isFinite(p.daily_loss_limit_pct) || p.daily_loss_limit_pct < 0.1 || p.daily_loss_limit_pct > 20 ||
@@ -11729,7 +12202,12 @@ _PORTAL_JS = r"""(function () {
         p.stop_loss_atr < 0.5 || p.stop_loss_atr > 8 || p.take_profit_atr < 0.5 || p.take_profit_atr > 12 ||
         p.max_spread_atr_pct < 1 || p.max_spread_atr_pct > 100 ||
         p.max_atr_ratio_pct < 110 || p.max_atr_ratio_pct > 1000 ||
-        p.max_slippage_atr_pct < 1 || p.max_slippage_atr_pct > 50) {
+        p.max_slippage_atr_pct < 1 || p.max_slippage_atr_pct > 50 ||
+        (mode === "cash" && (p.cash_max_basket_risk_pct < 0.1 || p.cash_max_basket_risk_pct > 10 ||
+         p.cash_max_basket_loss_pct < 0.1 || p.cash_max_basket_loss_pct > 10 || p.cash_basket_tp_rr < 0.5 || p.cash_basket_tp_rr > 5 ||
+         p.cash_grid_sensitivity < 0.5 || p.cash_grid_sensitivity > 3 || p.cash_min_entry_quality < 40 || p.cash_min_entry_quality > 95 ||
+         p.cash_max_hold_minutes < 15 || p.cash_max_hold_minutes > 1440 || p.cash_min_strength_gap < 0 || p.cash_min_strength_gap > 2 ||
+         !p.cash_categories.length || p.cash_categories.some(function(x){return ["forex","metals","indices","energies","crypto","other"].indexOf(x)<0;})))) {
       toast("Check the values. Per-trade risk is capped at 10% and positions at 10 per strategy.", "err"); return;
     }
     var profiles = Object.assign({}, (S.settings && S.settings.strategy_profiles) || {});
@@ -12580,6 +13058,7 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
         <div class="strategy-card" data-mode="day"><div class="name">Day Trading</div><div class="desc">Intraday holds with session-aware filters and wider cooldowns.</div><div class="row"><button class="btn sm" data-set-mode="day" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="day" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="day" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="day" type="button">End</button><span class="muted" data-strategy-status="day">Stopped</span></div></div>
         <div class="strategy-card" data-mode="swing"><div class="name">Swing Trading</div><div class="desc">Multi-bar trend following with ADX and higher timeframe context.</div><div class="row"><button class="btn sm" data-set-mode="swing" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="swing" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="swing" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="swing" type="button">End</button><span class="muted" data-strategy-status="swing">Stopped</span></div></div>
         <div class="strategy-card" data-mode="scalp_money"><div class="name">Scalp Money</div><div class="desc">Independent multi-stage strategy (A / B / C) with its own learning and basket logic.</div><div class="row"><button class="btn sm" data-set-mode="scalp_money" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="scalp_money" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="scalp_money" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="scalp_money" type="button">End</button><span class="muted" data-strategy-status="scalp_money">Stopped</span></div></div>
+        <div class="strategy-card" data-mode="cash"><div class="name">CASH</div><div class="desc">Independent multi-market strength and adaptive-grid basket strategy with separate risk and learning.</div><div class="row"><button class="btn sm" data-set-mode="cash" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="cash" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="cash" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="cash" type="button">End</button><span class="muted" data-strategy-status="cash">Stopped</span></div></div>
       </div>
       <div class="panel" style="margin-top:14px">
         <div class="acct-head"><div><h3>Individual strategy settings</h3><p class="muted">Each strategy saves its own configuration to this account.</p></div><span class="badge b-demo">ACCOUNT-SCOPED</span></div>
@@ -12588,6 +13067,7 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
           <button class="btn sm ghost" type="button" data-profile-mode="day">Day</button>
           <button class="btn sm ghost" type="button" data-profile-mode="swing">Swing</button>
           <button class="btn sm ghost" type="button" data-profile-mode="scalp_money">Scalp Money</button>
+          <button class="btn sm ghost" type="button" data-profile-mode="cash">CASH</button>
         </div>
         <form id="form-strategy-profile" class="fgrid" novalidate>
           <div class="f"><label for="sp-risk">Risk per trade (%)</label><input id="sp-risk" type="number" min="0.1" max="10" step="0.1" value="1"></div>
@@ -12611,10 +13091,30 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
           <div class="f"><label class="toggle"><span>Adaptive learning</span><input id="sp-adaptive" type="checkbox" checked></label></div>
           <div class="f"><label class="toggle"><span>Learning direction override</span><input id="sp-direction" type="checkbox" checked></label></div>
           <div class="f"><label class="toggle"><span>Structure confirmation</span><input id="sp-structure" type="checkbox"></label></div>
+          <div id="sp-cash-settings" class="fgrid" style="grid-column:1/-1;display:none">
+            <div class="f"><label for="sp-cash-basket-risk">Maximum basket risk (% equity)</label><input id="sp-cash-basket-risk" type="number" min="0.1" max="10" step="0.1" value="3"></div>
+            <div class="f"><label for="sp-cash-basket-loss">Maximum basket loss (% equity)</label><input id="sp-cash-basket-loss" type="number" min="0.1" max="10" step="0.1" value="2"></div>
+            <div class="f"><label for="sp-cash-tp">Basket take-profit (R)</label><input id="sp-cash-tp" type="number" min="0.5" max="5" step="0.1" value="1.5"></div>
+            <div class="f"><label for="sp-cash-grid">Grid sensitivity (ATR multiplier)</label><input id="sp-cash-grid" type="number" min="0.5" max="3" step="0.1" value="1.2"></div>
+            <div class="f"><label for="sp-cash-quality">Minimum entry quality</label><input id="sp-cash-quality" type="number" min="40" max="95" step="1" value="55"></div>
+            <div class="f"><label for="sp-cash-hold">Maximum basket holding (minutes)</label><input id="sp-cash-hold" type="number" min="15" max="1440" step="15" value="240"></div>
+            <div class="f"><label for="sp-cash-strength">Minimum currency-strength gap (%)</label><input id="sp-cash-strength" type="number" min="0" max="2" step="0.01" value="0.02"></div>
+            <div class="f"><label for="sp-cash-categories">Instrument categories (comma-separated)</label><input id="sp-cash-categories" type="text" value="forex,metals,indices,energies,crypto,other"></div>
+            <p class="muted" style="grid-column:1/-1">Grid additions require adverse ATR spacing and a fresh directional confirmation. CASH uses currency strength for FX and trend/structure analysis for other broker-supported instruments.</p>
+          </div>
           <div class="f" style="align-self:end"><button class="btn" type="submit">Save this strategy's settings</button></div>
         </form>
         <p class="muted" id="sp-help" style="margin-top:10px">Risk controls remain subject to the server's hard safety limits.</p>
       </div>
+    </div>
+    <div class="panel" id="cash-strategy-panel" style="margin-top:14px">
+      <div class="acct-head"><div><h3>CASH baskets &amp; scanner</h3><p class="muted">Live diagnostics and basket controls for CASH only.</p></div><span class="badge b-demo" id="cash-learning-status">LEARNING · COLLECTING</span></div>
+      <div class="grid4" id="cash-stats"><div class="stat"><div class="k">Open positions</div><div class="v" id="cash-open-count">0</div></div><div class="stat"><div class="k">Active baskets</div><div class="v" id="cash-basket-count">0</div></div><div class="stat"><div class="k">Floating P/L</div><div class="v" id="cash-floating">0</div></div><div class="stat"><div class="k">Realized P/L</div><div class="v" id="cash-realized">0</div></div><div class="stat"><div class="k">Win rate</div><div class="v" id="cash-win-rate">—</div></div><div class="stat"><div class="k">Profit factor</div><div class="v" id="cash-pf">—</div></div><div class="stat"><div class="k">Maximum drawdown</div><div class="v" id="cash-max-dd">—</div></div></div>
+      <p class="muted" id="cash-scanner-status" style="margin-top:10px">Select an account to load CASH scanner status.</p>
+      <p class="muted" id="cash-strength-status">Currency strength will appear when CASH scans FX markets.</p>
+      <div id="cash-basket-list" class="stack-list"><div class="empty">No active CASH baskets.</div></div>
+      <h4 style="margin:14px 0 6px">Recent CASH trades</h4><div id="cash-trade-history" class="stack-list"><div class="empty">No CASH trades recorded.</div></div>
+      <p class="muted" id="cash-diagnostics" style="margin-top:10px">CASH diagnostics unavailable.</p>
     </div>
     <div class="panel" id="scalp-money-panel">
       <h3>Scalp Money stage</h3>
