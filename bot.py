@@ -3589,7 +3589,10 @@ def scalp_sig(client, sym):
     from a data/API problem.
     """
     m5 = cached(client, sym, "M5", 80)
-    m15 = cached(client, sym, "M15", 800)
+    # The trend filter needs 200 closed M15 bars. Request a small safety margin,
+    # not 800 bars: oversized history requests can trigger multiple paged broker
+    # reads and stall every strategy behind Exness' account-wide GET rate gate.
+    m15 = cached(client, sym, "M15", 220)
     if len(m5) < 30 or len(m15) < 200:
         print(f"[signal diag] {sym}: insufficient candles M5={len(m5)}/30 M15={len(m15)}/200")
         return None
