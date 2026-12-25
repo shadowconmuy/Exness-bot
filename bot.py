@@ -7907,7 +7907,8 @@ class AccountEngine:
                 starts=[_fin(p.get("basket_created_at") or p.get("opened_at")) for p in live]
                 starts=[x for x in starts if x and x>0]
                 holds=[int(p.get("max_hold_seconds") or 0) for p in live if int(p.get("max_hold_seconds") or 0)>0]
-                expired=bool(starts and holds and self._clock()-min(starts)>=min(holds))
+                auto_manage = live[0].get("cash_auto_basket_management") is not False
+                expired=bool(auto_manage and starts and holds and self._clock()-min(starts)>=min(holds))
                 floating=0.0
                 for p in live:
                     row=broker_by_id[str(p.get("id"))]
@@ -7924,14 +7925,14 @@ class AccountEngine:
                 risk=sum(max(0.0,_fin(p.get("risk_usd"),0.0) or 0.0) for p in live)
                 tp_rr=_fin(live[0].get("basket_tp_rr"),1.5) or 1.5
                 max_loss=equity*(_fin(live[0].get("basket_max_loss_pct"),2.0) or 2.0)/100.0
-                take=floating>=risk*tp_rr and risk>0
+                take=auto_manage and floating>=risk*tp_rr and risk>0
                 loss=floating<=-max_loss and max_loss>0
                 invalid=False
                 try:
                     bars=cached(self.client,str(live[0]["symbol"]),"M15",70); c=[float(x["close"]) for x in bars]
                     if len(c)>=55:
                         ef,es=ema(c,20),ema(c,50); side=str(live[0].get("side","")).lower()
-                        invalid=(side=="buy" and ef<es) or (side=="sell" and ef>es)
+                        invalid=auto_manage and ((side=="buy" and ef<es) or (side=="sell" and ef>es))
                 except Exception: pass
                 closing=any(p.get("basket_closing") for p in live)
                 total_volume = sum(float(p.get("lots",0) or 0) for p in live)
@@ -8738,6 +8739,7 @@ class AccountEngine:
                     "cash_grid_level": int(sig.get("grid_level", len(basket_members))) if strategy == "cash" else None,
                     "cash_grid_spacing": _fin(sig.get("grid_spacing")) if strategy == "cash" else None,
                     "cash_strength_snapshot": sig.get("currency_strength") if strategy == "cash" else None,
+                    "cash_auto_basket_management": bool(settings.get("cash_auto_basket_management", True)) if strategy == "cash" else None,
                     "basket_max_loss_pct": float(settings.get("cash_max_basket_loss_pct", 2.0)) if strategy == "cash" else None,
                     "max_hold_seconds": int(float(settings.get("cash_max_hold_minutes", 240)) * 60) if strategy == "cash" else int(stage_cfg.get("max_hold_minutes", 60)) * 60 if strategy == "scalp_money" else 0}
             self.db.update_order_intent(self.user_id, self.account_label, key, "submitted", detail=json.dumps(plan, default=str))
@@ -12153,6 +12155,7 @@ _PORTAL_JS = r"""(function () {
       "sp-cash-strength":p.cash_min_strength_gap == null ? 0.02 : p.cash_min_strength_gap};
     Object.keys(cashMap).forEach(function(id){if($(id))$(id).value=cashMap[id];});
     if ($("sp-cash-categories")) $("sp-cash-categories").value = (p.cash_categories || ["forex","metals","indices","energies","crypto","other"]).join(",");
+    if ($("sp-cash-auto")) $("sp-cash-auto").checked = p.cash_auto_basket_management !== false;
     var watchField = $("sp-swing-watchlist-field");
     if (watchField) watchField.style.display = mode === "swing" ? "block" : "none";
     S.swingWatchlist = Array.isArray(S.settings && S.settings.swing_watchlist) ?
@@ -12193,7 +12196,7 @@ _PORTAL_JS = r"""(function () {
       cash_min_strength_gap:Number($("sp-cash-strength").value),
       cash_scan_batch_size:12,
       cash_categories:String($("sp-cash-categories").value||"").split(",").map(function(x){return x.trim().toLowerCase();}).filter(Boolean),
-      cash_auto_basket_management:true
+      cash_auto_basket_management:$("sp-cash-auto").checked
     });
     if (!isFinite(p.risk_per_trade) || p.risk_per_trade < 0.001 || p.risk_per_trade > 0.10 ||
         !Number.isInteger(p.max_positions) || p.max_positions < 1 || p.max_positions > 10 ||
@@ -13100,7 +13103,8 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
             <div class="f"><label for="sp-cash-hold">Maximum basket holding (minutes)</label><input id="sp-cash-hold" type="number" min="15" max="1440" step="15" value="240"></div>
             <div class="f"><label for="sp-cash-strength">Minimum currency-strength gap (%)</label><input id="sp-cash-strength" type="number" min="0" max="2" step="0.01" value="0.02"></div>
             <div class="f"><label for="sp-cash-categories">Instrument categories (comma-separated)</label><input id="sp-cash-categories" type="text" value="forex,metals,indices,energies,crypto,other"></div>
-            <p class="muted" style="grid-column:1/-1">Grid additions require adverse ATR spacing and a fresh directional confirmation. CASH uses currency strength for FX and trend/structure analysis for other broker-supported instruments.</p>
+            <div class="f"><label class="toggle"><span>Automatic basket management</span><input id="sp-cash-auto" type="checkbox" checked></label></div>
+            <p class="muted" style="grid-column:1/-1">Grid additions require adverse ATR spacing and a fresh directional confirmation. CASH uses currency strength for FX and trend/structure analysis for other broker-supported instruments. The maximum basket-loss guard remains active even if automatic profit/time exits are disabled.</p>
           </div>
           <div class="f" style="align-self:end"><button class="btn" type="submit">Save this strategy's settings</button></div>
         </form>
