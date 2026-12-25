@@ -4306,7 +4306,10 @@ def rank_tradable(c, insts, scan=10, offset=0, return_meta=False):
     groups = {"forex": 0, "metals": 0, "oil": 0, "crypto": 0,
               "indices": 0, "other": 0}
     for symbol in discover_tradable_symbols(c, insts):
-        if symbol in seen or not contract_spec(symbol, c):
+        # The broker's account universe includes instruments whose sessions are
+        # temporarily closed. Keep them discoverable, but rank only instruments
+        # Exness currently permits to trade.
+        if symbol in seen or not contract_spec(symbol, c) or not instrument_session_is_open(c, symbol):
             continue
         seen.add(symbol)
         supported.append(symbol)
