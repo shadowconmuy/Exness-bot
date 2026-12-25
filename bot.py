@@ -10044,7 +10044,7 @@ async def multi_cash_close_basket(account_label: str, basket_id: str, request: R
         "close_reason": "manual basket close", "confirmed_closed_ids": closed}, label)
     return {"ok": not pending, "basket_id": wanted, "broker_confirmed_closed": closed, "pending_or_failed": pending}
 
-@app.put("/api/accounts/{account_label}/settings")@app.put("/api/accounts/{account_label}/settings")
+@app.put("/api/accounts/{account_label}/settings")
 async def multi_save_settings(account_label: str, r: MultiSettingsRequest, request: Request):
     user = _multi_user(request); label = _multi_label(account_label)
     saved_account = app_database.get_broker_account_meta(user["id"], label)
