@@ -3822,7 +3822,8 @@ def cash_sig(client, symbol, strength_map, existing_positions, settings, equity)
     if any(str(p.get("side","")).lower() != side for p in existing_positions
            if str(p.get("symbol","")).upper() == sym and not p.get("pending_close")): return None
     if members:
-        latest_entry = max(float(p.get("entry",0) or 0) for p in members)
+        latest_member = max(members, key=lambda p: _fin(p.get("opened_at"),0.0) or 0.0)
+        latest_entry = float(latest_member.get("entry",0) or 0)
         adverse = latest_entry-float(last["close"]) if side=="buy" else float(last["close"])-latest_entry
         if adverse < spacing: return None
     key = json.dumps([sym,side,last.get("time",last.get("timestamp",last.get("from"))),last.get("open"),last.get("high"),last.get("low"),last.get("close")],separators=(",",":"),default=str)
