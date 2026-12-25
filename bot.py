@@ -8830,8 +8830,9 @@ class AccountEngine:
                     self.db.update_order_intent(self.user_id,self.account_label,key,"unknown",
                         position_id=str(broker_id),detail=json.dumps(plan,default=str))
                     self.state["unresolved_order"] = key
-                    self._halt("CASH fill exceeded basket risk cap and broker close could not be confirmed: "+_redact_diagnostic_text(close_error))
-                    return self._reject(sig,"CASH over-cap fill is unresolved; account entries halted pending broker reconciliation")
+                    self.state.setdefault("strategy_status",{}).setdefault("cash",{})["last_error"] = "Over-cap CASH fill close is unresolved: "+_redact_diagnostic_text(close_error)
+                    self._entries_blocked = self._entries_blocked or "unresolved CASH over-cap fill; reconcile broker position before new entries"
+                    return self._reject(sig,"CASH over-cap fill is unresolved; entries remain blocked until broker reconciliation confirms its state")
         stored.append(position)
         try:
             self.db.replace_positions(self.user_id, stored, self.account_label)
