@@ -7685,11 +7685,72 @@ class AccountEngine:
             self.state["last_management_error"] = "audit persistence failed: " + type(exc).__name__
             self._entries_blocked = self._entries_blocked or "management audit could not be saved"
 
+    def _manage_scalp_money_baskets(self, positions, broker_by_id):
+        """Close each Scalp Money symbol/direction basket at its own TP, loss or holding limit."""
+        groups = defaultdict(list)
+        for position in positions:
+            if (str(position.get("strategy", "")).lower() == "scalp_money"
+                    and position.get("basket_id") and not position.get("pending_close")):
+                groups[str(position["basket_id"])].append(position)
+        closing_ids, changed = set(), False
+        fx = _fin(self.state.get("account_currency_to_usd"), 1.0) or 1.0
+        for basket_id, members in groups.items():
+            live = [p for p in members if str(p.get("id")) in broker_by_id]
+            if not live:
+                continue
+            already_closing = any(p.get("basket_closing") for p in live)
+            try:
+                starts = [_fin(p.get("basket_created_at") or p.get("opened_at")) for p in live]
+                starts = [x for x in starts if x is not None and x > 0]
+                limits = [int(p.get("max_hold_seconds") or 0) for p in live]
+                limits = [x for x in limits if x > 0]
+                hold_expired = bool(starts and limits and self._clock() - min(starts) >= min(limits))
+                basket_pnl = 0.0
+                for member in live:
+                    broker_row = broker_by_id[str(member.get("id"))]
+                    if any(broker_row.get(k) is not None for k in ("profit", "swap", "commission")):
+                        net = sum(_fin(broker_row.get(k), 0.0) or 0.0 for k in ("profit", "swap", "commission"))
+                        basket_pnl += net * fx
+                    else:
+                        tick = self.client.get_tick(str(member["symbol"]))
+                        price = float(tick["bid"] if str(member.get("side")).lower() == "buy" else tick["ask"])
+                        basket_pnl += pnl_usd(self.client, member["symbol"], member["side"],
+                                              float(member["entry"]), price, float(member["lots"]))
+                basket_risk = sum(max(0.0, _fin(p.get("risk_usd"), _fin(p.get("risk_budget_usd"), 0.0)) or 0.0)
+                                  for p in live)
+                rr = _fin(live[0].get("basket_tp_rr"), 1.0) or 1.0
+                pnl_exit = basket_risk > 0 and (basket_pnl >= basket_risk * rr or basket_pnl <= -basket_risk)
+                if not (already_closing or hold_expired or pnl_exit):
+                    continue
+                reason = ("Scalp Money basket maximum holding time" if hold_expired else
+                          "Scalp Money basket take-profit" if basket_pnl >= basket_risk * rr and basket_risk > 0 else
+                          "Scalp Money basket maximum-loss" if basket_pnl <= -basket_risk and basket_risk > 0 else
+                          "Scalp Money basket close retry")
+                for member in live:
+                    pid = str(member.get("id"))
+                    closing_ids.add(pid)
+                    if not member.get("basket_closing"):
+                        member["basket_closing"] = True
+                        changed = True
+                    try:
+                        self.client.close_position(pid, idempotency_key=f"basket-{hashlib.sha256((basket_id + pid).encode()).hexdigest()[:24]}")
+                        self._record_management(member, reason, basket_id=basket_id,
+                                                basket_pnl=round(basket_pnl, 4),
+                                                basket_risk=round(basket_risk, 4))
+                    except Exception as close_error:
+                        member["basket_close_error"] = _redact_diagnostic_text(close_error)
+                        changed = True
+                        self.state["last_management_error"] = member["basket_close_error"]
+            except Exception as exc:
+                self.state["last_management_error"] = "Scalp Money basket check failed: " + _redact_diagnostic_text(exc)
+        return closing_ids, changed
+
     def _manage(self, positions, broker_positions, equity):
         broker_by_id = {str(p.get("position_id", p.get("id"))): p for p in broker_positions}
+        closing_ids, basket_changed = self._manage_scalp_money_baskets(positions, broker_by_id)
         out = []
         for p in positions:
-            if p.get("pending_close") or self._stop.is_set():
+            if p.get("pending_close") or self._stop.is_set() or str(p.get("id")) in closing_ids:
                 out.append(p); continue
             item = broker_by_id.get(str(p.get("id")))
             if item is None:
@@ -7707,7 +7768,7 @@ class AccountEngine:
                 self.state["last_management_error"] = _redact_diagnostic_text(f"{type(exc).__name__}: {exc}")
                 self._entries_blocked = self._entries_blocked or "position management could not be verified"
             out.append(p)
-        if out != positions:
+        if basket_changed or out != positions:
             try:
                 self.db.replace_positions(self.user_id, out, self.account_label)
             except Exception as exc:
@@ -7940,7 +8001,9 @@ class AccountEngine:
         )
         status["discovery_complete"] = self._discovery_complete
         status["scan_stage"] = "checking_strategy_gate"
-        held = {str(p.get("symbol", "")).upper() for p in positions if not p.get("pending_close")}
+        held = {str(p.get("symbol", "")).upper() for p in positions
+                if not p.get("pending_close")
+                and (mode != "scalp_money" or str(p.get("strategy", "scalp")).lower() != "scalp_money")}
         gate_started = time.monotonic()
         status["gate_check_started_at"] = int(self._clock())
         allowed, reason, detail = _al_strategy_gate(self.learning, mode)
@@ -8040,8 +8103,15 @@ class AccountEngine:
             stage = str(settings.get("scalp_money_stage", "A")).upper()
             if stage not in SCALP_MONEY_STAGES:
                 self.state["last_error"] = "Invalid Scalp Money stage"; return
-            pool = sorted((x for x in symbols if _scalp_scan_priority(x) < 2 or str(x).upper().startswith(("XAU", "GOLD"))),
-                          key=lambda x: (0 if str(x).upper().startswith(("XAU", "GOLD")) else 1, _scalp_scan_priority(x)))
+            pool = sorted(
+                (x for x in symbols if x not in held),
+                key=lambda x: (
+                    0 if str(x).upper().startswith(("XAU", "GOLD")) else
+                    1 if _scalp_scan_priority(x) == 0 else
+                    2 if _scalp_scan_priority(x) == 1 else 3,
+                    _scalp_scan_priority(x), str(x).upper()
+                )
+            )
             if pool:
                 batch_size = max(4, min(12, int(settings.get("scalp_money_scan_batch_size", 8) or 8)))
                 offset = self._scan_offset % len(pool)
@@ -8049,7 +8119,6 @@ class AccountEngine:
                 self._scan_offset = (offset + len(batch)) % len(pool)
                 for symbol in batch:
                     if self._stop.is_set(): break
-                    if symbol in held: continue
                     sig = safely(scalp_money_sig, self.client, symbol, stage)
                     if sig: signals.append(sig)
                 signals.sort(key=lambda x: float(x.get("quality_score", 0)), reverse=True)
@@ -8220,34 +8289,33 @@ class AccountEngine:
         guard = self._frequency_guard(strategy, symbol, settings)
         if guard: return self._reject(sig, guard)
         positions = self.db.list_positions(self.user_id, self.account_label)
-        if any(str(p.get("symbol", "")).upper() == symbol and not p.get("pending_close") for p in positions):
+        same_symbol = [p for p in positions
+                       if str(p.get("symbol", "")).upper() == symbol and not p.get("pending_close")]
+        if strategy != "scalp_money" and same_symbol:
             return self._reject(sig, "a position is already open on this symbol")
+        if strategy == "scalp_money":
+            conflicting = [p for p in same_symbol
+                           if str(p.get("strategy", "scalp")).lower() != "scalp_money"
+                           or str(p.get("side", "")).lower() != str(side).lower()]
+            if conflicting:
+                return self._reject(sig, "Scalp Money basket cannot mix strategies or opposite directions")
+            signal_id = sig.get("signal_id")
+            if signal_id and any(p.get("signal_id") == signal_id for p in same_symbol):
+                return self._reject(sig, "this Scalp Money candle signal has already been used")
         base_risk = min(float(settings["risk_per_trade"]), HARD_MAX_RISK_PER_TRADE)
         if strategy == "scalp_money":
-            if ratio > 300 or spread["spread_atr_pct"] > 20:
+            # Market volatility may reduce configured risk; spread never does.
+            if ratio > 300:
                 base_risk *= 0.5
-            elif ratio > 220 or spread["spread_atr_pct"] > 15:
+            elif ratio > 220:
                 base_risk *= 0.75
-        factor = spread_cost_risk_multiplier(spread["spread_target_pct"], sig.get("strength", 0.0))
-        requested = RiskManager.clamp_risk_fraction(base_risk * min(1.0, factor))   # spread can only reduce risk
+        factor = 1.0 if strategy == "scalp_money" else spread_cost_risk_multiplier(
+            spread["spread_target_pct"], sig.get("strength", 0.0)
+        )
+        requested = RiskManager.clamp_risk_fraction(base_risk * min(1.0, factor))
         daily = self.db.get_daily_risk(self.user_id, today, self.account_label) or {}
         control = self.db.get_account_control(self.user_id, self.account_label)
         max_open = strategy_max_positions_for(settings, strategy)
-        if strategy == "scalp_money":
-            quality = _fin(sig.get("quality_score", sig.get("strength", 0.0)), 0.0) or 0.0
-            spread_quality = float(spread.get("spread_atr_pct", 100.0) or 100.0)
-            dynamic_slots = 1
-            if quality >= 35: dynamic_slots = 2
-            if quality >= 45 and spread_quality <= 12.5 and ratio <= 250: dynamic_slots = 3
-            if quality >= 52 and spread_quality <= 8.0 and 80 <= ratio <= 180: dynamic_slots = 4
-            if quality >= 58 and spread_quality <= 6.0 and 80 <= ratio <= 150: dynamic_slots = 5
-            if quality >= 64 and spread_quality <= 6.0 and 80 <= ratio <= 150: dynamic_slots = 6
-            if quality >= 68 and spread_quality <= 5.0 and 80 <= ratio <= 145: dynamic_slots = 7
-            if quality >= 72 and spread_quality <= 4.5 and 80 <= ratio <= 140: dynamic_slots = 8
-            if quality >= 76 and spread_quality <= 4.0 and 80 <= ratio <= 135: dynamic_slots = 9
-            if quality >= 80 and spread_quality <= 3.5 and 80 <= ratio <= 130: dynamic_slots = 10
-            if ratio > 300 or spread_quality > 20: dynamic_slots = max(1, dynamic_slots - 1)
-            max_open = min(max_open, dynamic_slots)
         today_trades = []
         try:
             for t in (self.db.list_trades(self.user_id, account_label=self.account_label) or []):
@@ -8278,7 +8346,8 @@ class AccountEngine:
         stop_distance = stop_atr * atr_value
         sl = entry - stop_distance if side == "buy" else entry + stop_distance
         tp = entry + target_atr * atr_value if side == "buy" else entry - target_atr * atr_value
-        ok_stops, why_stops = RiskManager.validate_stops(side, entry, sl, tp, atr=atr_value, spread=ask - bid,
+        stop_validation_spread = 0.0 if strategy == "scalp_money" else ask - bid
+        ok_stops, why_stops = RiskManager.validate_stops(side, entry, sl, tp, atr=atr_value, spread=stop_validation_spread,
                                                          min_distance=broker_min_stop_distance(conditions), max_sl_atr=8.0)
         if not ok_stops: return self._reject(sig, "stop validation: " + why_stops)
         try:
@@ -8357,12 +8426,25 @@ class AccountEngine:
             created, row = self.db.create_order_intent(self.user_id, self.account_label, key, strategy, symbol, side, lots)
             if not created:
                 return self._reject(sig, f"duplicate order prevented (intent {row['status']})")
+            stage = str(sig.get("stage", "A")).upper()
+            stage_cfg = SCALP_MONEY_STAGES.get(stage, SCALP_MONEY_STAGES["A"])
+            basket_id = f"scalp_money:{symbol}:{side}" if strategy == "scalp_money" else None
+            basket_members = [p for p in stored if p.get("basket_id") == basket_id] if basket_id else []
+            basket_starts = [_fin(p.get("basket_created_at") or p.get("opened_at")) for p in basket_members]
+            basket_starts = [value for value in basket_starts if value is not None and value > 0]
+            opened_at = self._clock()
             plan = {"symbol": symbol, "side": side, "lots": lots, "entry": entry, "sl": sl, "tp": tp, "strategy": strategy,
                     "atr": atr_value, "initial_risk": stop_distance, "risk": risk, "risk_usd": risk_usd,
                     "usd_per_unit": per_unit, "setup_type": sig.get("setup_type", "general"),
                     "session": adaptive_session_utc(), "original_signal_side": sig.get("original_signal_side", side),
                     "partial_taken": False, "break_even_moved": False, "trailing_stop_active": False,
-                    "opened_at": self._clock(), "pnl": 0.0}
+                    "opened_at": opened_at, "pnl": 0.0,
+                    "basket_id": basket_id,
+                    "basket_tp_rr": _fin(settings.get("basket_tp_rr"), 1.0) if strategy == "scalp_money" else None,
+                    "basket_created_at": min(basket_starts) if basket_starts else (opened_at if strategy == "scalp_money" else None),
+                    "max_hold_seconds": int(stage_cfg.get("max_hold_minutes", 60)) * 60 if strategy == "scalp_money" else 0,
+                    "signal_id": sig.get("signal_id") if strategy == "scalp_money" else None,
+                    "stage": stage if strategy == "scalp_money" else None}
             self.db.update_order_intent(self.user_id, self.account_label, key, "submitted", detail=json.dumps(plan, default=str))
             try:
                 result = self.client.place_order(symbol, side, lots, sl, tp, idempotency_key=key)
@@ -8448,23 +8530,26 @@ class AccountEngine:
         self._record_management(position, "Position opened", lots=position["lots"], stop_loss=position["sl"],
                                 take_profit=position["tp"], risk_pct=round(plan["risk"] * 100, 4))
         max_slip = float(settings["max_slippage_atr_pct"])
-        over_risk = real_risk_usd is not None and real_risk_usd > HARD_MAX_RISK_PER_TRADE * equity * (1 + 1e-9)
-        if slippage_pct is None or slippage_pct > max_slip or over_risk:
+        approved_risk = min(HARD_MAX_RISK_PER_TRADE, _fin(plan.get("risk"), HARD_MAX_RISK_PER_TRADE))
+        over_risk = real_risk_usd is not None and real_risk_usd > approved_risk * equity * (1 + 1e-9)
+        slippage_exceeded = (str(plan.get("strategy", "")).lower() != "scalp_money"
+                             and slippage_pct is not None and slippage_pct > max_slip)
+        if slippage_pct is None or slippage_exceeded or over_risk:
             try:
                 self.client.close_position(str(broker_id), idempotency_key=f"slip-{key}")
-                self._record_management(position, "Fill closed: actual stop-loss exposure above 10%" if over_risk else
-                                        ("Fill rejected by slippage guard" if slippage_pct is not None else "Fill price unavailable; closed"))
+                reason = ("actual stop-loss exposure exceeded configured per-trade risk" if over_risk else
+                          ("Fill rejected by slippage guard" if slippage_exceeded else "Fill price unavailable; closed"))
+                self._record_management(position, "Fill closed: " + reason)
                 strategy_status["last_entry_result"] = {
                     "status": "fill_closed_by_safety_guard",
                     "symbol": symbol,
                     "side": side,
                     "position_id": str(broker_id),
-                    "reason": "actual risk exceeded 10%" if over_risk else
-                              ("slippage exceeded configured limit" if slippage_pct is not None else "fill price unavailable"),
+                    "reason": reason,
                     "at": int(self._clock()),
                 }
             except Exception as close_error:
-                self._halt("Fill slippage could not be accepted and the close failed; reconcile before restarting")
+                self._halt("Fill safety close failed; reconcile before restarting")
                 self.state["last_management_error"] = _redact_diagnostic_text(close_error)
         return None
 
