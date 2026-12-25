@@ -211,7 +211,7 @@ class LearningScope:
         self.user_id = int(user_id)
         self.account_label = str(account_label)
         self.strategy = str(strategy or "").lower() or None
-        self.learning_label = "__cash_strategy_learning__" if self.strategy == "cash" else "__user_shared_learning__"
+        self.learning_label = f"__cash_strategy_learning__:{self.account_label}" if self.strategy == "cash" else "__user_shared_learning__"
         if self.strategy != "cash":
             with _al_migration_lock:
                 if self.user_id not in _al_migrated_users:
@@ -3726,7 +3726,29 @@ def scalp_money_sig(client, sym, stage=None):
 
 _CASH_FX_CODES = {"USD","EUR","GBP","JPY","CHF","CAD","AUD","NZD","NOK","SEK","DKK","PLN","SGD","HKD","CNH","MXN","ZAR","ILS","THB"}
 
-def cash_currency_strength(client, symbols):
+
+def cash_category_allowed(client, symbol, settings):
+    """Map broker instrument category metadata to CASH user-selected categories."""
+    selected = settings.get("cash_categories") or ["forex", "metals", "indices", "energies", "crypto", "other"]
+    selected = {str(x).lower() for x in selected}
+    try:
+        meta = getattr(client, "_instrument_specs", {}).get(str(symbol).upper(), {})
+        cond = meta.get("conditions", {}) if isinstance(meta, dict) else {}
+        raw = str(cond.get("category", "") or "").lower()
+    except Exception:
+        raw = ""
+    if raw in ("forex", "currencies", "currency", "fx"): category = "forex"
+    elif "metal" in raw: category = "metals"
+    elif "index" in raw or "indices" in raw: category = "indices"
+    elif "energ" in raw or "oil" in raw or "gas" in raw: category = "energies"
+    elif "crypto" in raw: category = "crypto"
+    elif raw: category = "other"
+    else:
+        sym = str(symbol).upper()
+        category = "forex" if len(sym) == 6 and sym.isalpha() and sym[:3] in _CASH_FX_CODES and sym[3:] in _CASH_FX_CODES else "other"
+    return category in selected
+
+def cash_currency_strength(client, symbols):def cash_currency_strength(client, symbols):
     """Relative currency strength from recent H1 returns across a broker-verified scan batch."""
     totals, counts = defaultdict(float), defaultdict(int)
     for symbol in symbols:
@@ -8302,7 +8324,7 @@ class AccountEngine:
         elif mode == "cash":
             foreign_held = {str(p.get("symbol", "")).upper() for p in positions
                             if not p.get("pending_close") and str(p.get("strategy", "scalp")).lower() != "cash"}
-            pool = [x for x in symbols if x not in foreign_held]
+            pool = [x for x in symbols if x not in foreign_held and cash_category_allowed(self.client, x, settings)]
             if pool:
                 batch_size = max(4, min(16, int(settings.get("cash_scan_batch_size", 12) or 12)))
                 offset = self._cash_scan_offset % len(pool)
@@ -9890,11 +9912,83 @@ async def multi_account_performance(account_label: str, request: Request):
 async def multi_account_learning(account_label: str, request: Request):
     user, label, _meta = _owned_account(request, account_label)
     scope = LearningScope(user["id"], label)
-    return {"status": _al_get_status(scope, _al_DEFAULTS), "scorecard": _al_scorecard(scope),
-            "learning_scope": "shared_across_this_users_demo_and_real_accounts",
-            "decisions": app_database.list_learning_decisions(user["id"], scope.learning_label)}
+    cash_scope = LearningScope(user["id"], label, strategy="cash")
+    normal = _al_get_status(scope, _al_DEFAULTS)
+    cash_status = _al_get_status(cash_scope, _al_DEFAULTS)
+    normal["strategies"]["cash"] = cash_status["strategies"]["cash"]
+    normal["scorecard"]["cash"] = _al_scorecard(cash_scope)["cash"]
+    normal["learning_scopes"] = {"existing_strategies": "user_shared_demo_real", "cash": "cash_account_scoped"}
+    normal["cash_decisions"] = app_database.list_learning_decisions(user["id"], cash_scope.learning_label)
+    return normal
 
-@app.put("/api/accounts/{account_label}/settings")
+
+@app.get("/api/accounts/{account_label}/cash")
+async def multi_cash_status(account_label: str, request: Request):
+    user, label, _meta = _owned_account(request, account_label)
+    positions = [p for p in app_database.list_positions(user["id"], label)
+                 if str(p.get("strategy", "")).lower() == "cash" and not p.get("pending_close")]
+    groups = defaultdict(list)
+    for p in positions:
+        groups[str(p.get("basket_id") or f"cash:{p.get('symbol')}:{p.get('side')}")].append(p)
+    runtime = _MULTI_RUNTIMES.peek(user["id"], label)
+    state = _public_state(runtime.state) if runtime else {}
+    status = (state.get("strategy_status") or {}).get("cash", {})
+    trades = [t for t in app_database.list_trades(user["id"], account_label=label)
+              if str(t.get("strategy", "")).lower() == "cash"]
+    wins = [t for t in trades if float(t.get("pnl", 0) or 0) > 0]
+    gross_loss = sum(abs(float(t.get("pnl", 0) or 0)) for t in trades if float(t.get("pnl", 0) or 0) < 0)
+    realized = sum(float(t.get("pnl", 0) or 0) for t in trades)
+    cash_scope = LearningScope(user["id"], label, strategy="cash")
+    score = _al_scorecard(cash_scope).get("cash", {})
+    baskets = app_database.list_cash_baskets(user["id"], label)
+    result = {"strategy": "cash", "running": bool((state.get("strategy_running") or {}).get("cash")),
+        "status": status, "positions": positions, "open_baskets": len(groups),
+        "floating_pnl": sum(float(p.get("pnl", p.get("unrealized_pnl", 0)) or 0) for p in positions),
+        "realized_pnl": round(realized, 4), "win_rate_pct": round(100*len(wins)/len(trades), 2) if trades else None,
+        "profit_factor": round(sum(max(0,float(t.get("pnl",0) or 0)) for t in trades)/gross_loss, 3) if gross_loss>0 else None,
+        "trades": trades[:20], "learning": score, "baskets": baskets,
+        "errors": status.get("last_error") or status.get("last_signal_error") or ""}
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with contextlib.suppress(Exception):
+        app_database.save_cash_performance(user["id"], label, today, {
+            "realized_pnl": result["realized_pnl"], "floating_pnl": result["floating_pnl"],
+            "positions": len(positions), "baskets": len(groups), "win_rate_pct": result["win_rate_pct"],
+            "profit_factor": result["profit_factor"]})
+    result["performance_history"] = app_database.list_cash_performance(user["id"], label, 90)
+    return result
+
+@app.post("/api/accounts/{account_label}/cash/baskets/{basket_id}/close")
+async def multi_cash_close_basket(account_label: str, basket_id: str, request: Request):
+    user, label, _meta = _owned_account(request, account_label)
+    wanted = str(basket_id or "").strip()
+    if not wanted or len(wanted) > 160:
+        raise HTTPException(400, "Invalid CASH basket id")
+    runtime = _MULTI_RUNTIMES.get(user["id"], label)
+    positions = [p for p in app_database.list_positions(user["id"], label)
+                 if str(p.get("strategy", "")).lower() == "cash" and str(p.get("basket_id") or "") == wanted
+                 and not p.get("pending_close")]
+    if not positions:
+        raise HTTPException(404, "No open CASH positions were found in this basket")
+    closed, pending = [], []
+    with runtime.engine._order_lock:
+        for p in positions:
+            pid = str(p.get("id") or "")
+            if not pid: continue
+            try:
+                runtime.client.close_position(pid, idempotency_key="cash-manual-"+hashlib.sha256((wanted+pid).encode()).hexdigest()[:24])
+                fresh = runtime.client.get_positions()
+                if any(str(x.get("position_id", x.get("id"))) == pid for x in fresh if isinstance(x, dict)):
+                    pending.append(pid)
+                else:
+                    closed.append(pid)
+            except Exception as exc:
+                pending.append({"position_id": pid, "error": _redact_diagnostic_text(exc)})
+    app_database.upsert_cash_basket(user["id"], {"basket_id": wanted, "symbol": positions[0].get("symbol"),
+        "side": positions[0].get("side"), "status": "closed" if not pending else "closing",
+        "close_reason": "manual basket close", "confirmed_closed_ids": closed}, label)
+    return {"ok": not pending, "basket_id": wanted, "broker_confirmed_closed": closed, "pending_or_failed": pending}
+
+@app.put("/api/accounts/{account_label}/settings")@app.put("/api/accounts/{account_label}/settings")
 async def multi_save_settings(account_label: str, r: MultiSettingsRequest, request: Request):
     user = _multi_user(request); label = _multi_label(account_label)
     saved_account = app_database.get_broker_account_meta(user["id"], label)
@@ -9943,6 +10037,12 @@ async def multi_save_settings(account_label: str, r: MultiSettingsRequest, reque
                 if not isinstance(incoming[field], bool):
                     raise HTTPException(400, f"{field} must be true or false")
                 profile[field] = incoming[field]
+        if "cash_categories" in incoming:
+            allowed_categories = {"forex", "metals", "indices", "energies", "crypto", "other"}
+            cats = incoming["cash_categories"]
+            if not isinstance(cats, list) or not cats or len(cats) > 6 or any(str(x).lower() not in allowed_categories for x in cats):
+                raise HTTPException(400, "CASH categories must be a non-empty list of supported categories")
+            profile["cash_categories"] = list(dict.fromkeys(str(x).lower() for x in cats))
         profiles[strategy_name] = profile
     if incoming_profiles:
         settings["strategy_profiles"] = profiles
