@@ -2942,9 +2942,9 @@ class ExnessClient:
             raise RuntimeError("Exness returned instruments, but none contained a usable symbol")
         return normalized
 
-    def get_instrument_conditions(self, sym, timeout=8):
+    def get_instrument_conditions(self, sym):
         p = f"/v1/configuration/accounts/{self.account_id}/instruments/{sym}/conditions"
-        data = self._get_json(self._ap(), p, timeout=max(3, min(10, int(timeout))))
+        data = self._get_json(self._ap(), p, timeout=8)
         if not isinstance(data, dict) or data.get("instrument") != sym:
             raise RuntimeError("Exness did not return trading conditions for " + sym)
         return data
@@ -3839,7 +3839,7 @@ def cache_instrument_conditions(c, sym, force=False, *, sleep=time.sleep, stop=N
         # Retry transient transport/rate-limit failures. They are not evidence that
         # an instrument is invalid and must never be cached as an ineligible result.
         cond = _with_retry(
-            lambda: c.get_instrument_conditions(name, timeout=8),
+            lambda: c.get_instrument_conditions(name),
             attempts=2, base_delay=0.5, sleep=sleep, stop=stop
         )
         if not isinstance(cond, dict):
