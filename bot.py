@@ -3768,6 +3768,28 @@ def cash_currency_strength(client, symbols):
             continue
     return {currency: totals[currency] / max(1, counts[currency]) for currency in totals}
 
+def cash_grid_risk_multiplier(grid_level, basket_floating_pnl, equity, max_loss_pct):
+    """Reduce each successive CASH grid entry's risk; never pyramid risk upward.
+
+    The level factor decays with every existing basket member. A growing basket
+    drawdown applies a second reduction. The result is always in [0.10, 1.0].
+    """
+    try:
+        level = max(0, min(9, int(grid_level)))
+        pnl = float(basket_floating_pnl)
+        account_equity = float(equity)
+        loss_pct = float(max_loss_pct)
+    except (TypeError, ValueError, OverflowError):
+        return 0.10
+    if not all(math.isfinite(x) for x in (pnl, account_equity, loss_pct)) or account_equity <= 0 or loss_pct <= 0:
+        return 0.10
+    level_factor = 1.0 / (1.0 + 0.50 * level)
+    loss_budget = max(1.0, account_equity * loss_pct / 100.0)
+    drawdown_ratio = min(1.0, max(0.0, -pnl) / loss_budget)
+    drawdown_factor = 1.0 - 0.50 * drawdown_ratio
+    return max(0.10, min(1.0, level_factor * drawdown_factor))
+
+
 def cash_sig(client, symbol, strength_map, existing_positions, settings, equity):
     """CASH trend/structure signal with confirmation-gated ATR-adaptive grid additions."""
     sym = str(symbol or "").upper()
@@ -7205,7 +7227,7 @@ ACCOUNT_SETTING_DEFAULTS = {
     "stop_loss_atr": 2.0, "take_profit_atr": 3.0, "learning_direction_override": True,
     "adaptive_learning": True, "structure_confirmation": False, "whitelist": ["EURUSD", "GBPUSD", "XAUUSD"],
     # Per-strategy open-position caps (1–10 each). Account hard ceiling remains HARD_MAX_OPEN_POSITIONS.
-    "strategy_max_positions": {"scalp": 2, "day": 2, "swing": 2, "scalp_money": 2, "cash": 2},
+    "strategy_max_positions": {"scalp": 2, "day": 2, "swing": 2, "scalp_money": 2, "cash": 5},
     "strategy_profiles": {},
 }
 
@@ -8586,6 +8608,20 @@ class AccountEngine:
             if signal_id and any(p.get("signal_id") == signal_id for p in same_symbol):
                 return self._reject(sig, "this Scalp Money candle signal has already been used")
         base_risk = min(float(settings["risk_per_trade"]), HARD_MAX_RISK_PER_TRADE)
+        cash_basket = []
+        cash_grid_multiplier = 1.0
+        if strategy == "cash":
+            cash_basket = [p for p in positions if str(p.get("strategy", "")).lower() == "cash"
+                           and str(p.get("basket_id") or "") == str(sig.get("basket_id") or "")]
+            basket_floating_pnl = sum(float(p.get("pnl", p.get("unrealized_pnl", 0)) or 0) for p in cash_basket)
+            cash_grid_multiplier = cash_grid_risk_multiplier(
+                len(cash_basket), basket_floating_pnl, equity,
+                settings.get("cash_max_basket_loss_pct", 2.0))
+            # Risk-based lot-size reduction, not martingale escalation: each
+            # additional grid entry receives no more risk than the prior one.
+            base_risk *= cash_grid_multiplier
+            sig["grid_level"] = len(cash_basket)
+            sig["cash_grid_risk_multiplier"] = round(cash_grid_multiplier, 6)
         if strategy == "scalp_money":
             # Market volatility may reduce configured risk; spread never does.
             if ratio > 300:
@@ -8597,8 +8633,6 @@ class AccountEngine:
         )
         requested = RiskManager.clamp_risk_fraction(base_risk * min(1.0, factor))
         if strategy == "cash":
-            cash_basket = [p for p in positions if str(p.get("strategy", "")).lower() == "cash"
-                           and str(p.get("basket_id") or "") == str(sig.get("basket_id") or "")]
             used_basket_risk = sum(max(0.0, _fin(p.get("risk_usd"), 0.0) or 0.0) for p in cash_basket)
             max_basket_risk = equity * float(settings.get("cash_max_basket_risk_pct", 3.0)) / 100.0
             if used_basket_risk + requested * equity > max_basket_risk + 1e-8:
@@ -8738,6 +8772,7 @@ class AccountEngine:
                     "stage": stage if strategy == "scalp_money" else None,
                     "cash_grid_level": int(sig.get("grid_level", len(basket_members))) if strategy == "cash" else None,
                     "cash_grid_spacing": _fin(sig.get("grid_spacing")) if strategy == "cash" else None,
+                    "cash_grid_risk_multiplier": _fin(sig.get("cash_grid_risk_multiplier"), 1.0) if strategy == "cash" else None,
                     "cash_strength_snapshot": sig.get("currency_strength") if strategy == "cash" else None,
                     "cash_auto_basket_management": bool(settings.get("cash_auto_basket_management", True)) if strategy == "cash" else None,
                     "basket_max_loss_pct": float(settings.get("cash_max_basket_loss_pct", 2.0)) if strategy == "cash" else None,
@@ -8860,6 +8895,7 @@ class AccountEngine:
                     "entry_fill", {"symbol": symbol, "side": side, "basket_id": plan.get("basket_id"),
                     "lots": float(filled), "risk_usd": float(position.get("risk_usd", 0) or 0),
                     "grid_level": plan.get("cash_grid_level"), "grid_spacing": plan.get("cash_grid_spacing"),
+                    "grid_risk_multiplier": plan.get("cash_grid_risk_multiplier"),
                     "currency_strength": plan.get("cash_strength_snapshot"), "quality_score": sig.get("quality_score")})
         strategy_status["last_entry_result"] = {
             "status": "broker_fill_confirmed",
@@ -12071,7 +12107,7 @@ _PORTAL_JS = r"""(function () {
   function profileDefaults(mode) {
     var all = (S.settings && S.settings.strategy_profiles) || {};
     var p = all[mode] || {};
-    var defaults = { risk_per_trade: (S.settings && S.settings.risk_per_trade) || 0.005, max_positions: 2, daily_loss_limit_pct: 5,
+    var defaults = { risk_per_trade: (S.settings && S.settings.risk_per_trade) || 0.005, max_positions: mode === "cash" ? 5 : 2, daily_loss_limit_pct: 5,
       symbol_cooldown_seconds: mode === "swing" ? 1200 : mode === "day" ? 600 : 180,
       stop_loss_atr: 2, take_profit_atr: 3, max_spread_atr_pct: 20,
       max_atr_ratio_pct: 250, max_slippage_atr_pct: 10, adaptive_learning: true,
