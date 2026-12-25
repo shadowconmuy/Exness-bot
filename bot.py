@@ -7692,11 +7692,27 @@ class AccountEngine:
     def _manage_scalp_money_baskets(self, positions, broker_by_id):
         """Close each Scalp Money symbol/direction basket at its own TP, loss or holding limit."""
         groups = defaultdict(list)
-        for position in positions:
-            if (str(position.get("strategy", "")).lower() == "scalp_money"
-                    and position.get("basket_id") and not position.get("pending_close")):
-                groups[str(position["basket_id"])].append(position)
         closing_ids, changed = set(), False
+        for position in positions:
+            if (str(position.get("strategy", "")).lower() != "scalp_money"
+                    or position.get("pending_close")):
+                continue
+            # Adopt positions opened by the previous account-engine version so
+            # the new basket exits also protect trades already running at deploy.
+            symbol = str(position.get("symbol", "")).upper()
+            side = str(position.get("side", "")).lower()
+            if not position.get("basket_id") and symbol and side in ("buy", "sell"):
+                stage = str(position.get("stage", "A")).upper()
+                stage_cfg = SCALP_MONEY_STAGES.get(stage, SCALP_MONEY_STAGES["A"])
+                opened = _fin(position.get("opened_at"), self._clock()) or self._clock()
+                position["basket_id"] = f"scalp_money:{symbol}:{side}"
+                position["basket_tp_rr"] = _fin(position.get("basket_tp_rr"), 1.0) or 1.0
+                position["basket_created_at"] = _fin(position.get("basket_created_at"), opened) or opened
+                position["max_hold_seconds"] = int(position.get("max_hold_seconds") or
+                                                    int(stage_cfg.get("max_hold_minutes", 60)) * 60)
+                changed = True
+            if position.get("basket_id"):
+                groups[str(position["basket_id"])].append(position)
         fx = _fin(self.state.get("account_currency_to_usd"), 1.0) or 1.0
         for basket_id, members in groups.items():
             live = [p for p in members if str(p.get("id")) in broker_by_id]
