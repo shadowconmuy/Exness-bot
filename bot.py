@@ -7631,7 +7631,11 @@ class AccountEngine:
         p = dict(p)
         closed = local_volume - broker_volume
         scale = broker_volume / local_volume
-        p.update(lots=broker_volume, partial_taken=True, usd_per_unit=float(p.get("usd_per_unit", 0) or 0) * scale,
+        p.update(lots=broker_volume, partial_taken=True,
+                 usd_per_unit=float(p.get("usd_per_unit", 0) or 0) * scale,
+                 risk_usd=float(p.get("risk_usd", 0) or 0) * scale,
+                 risk_budget_usd=float(p.get("risk_budget_usd", 0) or 0) * scale,
+                 risk=float(p.get("risk", 0) or 0) * scale,
                  partial_closed_volume=float(p.get("partial_closed_volume", 0) or 0) + closed,
                  partial_reconciled_at=int(self._clock()))
         self._record_management(p, "Reconciled broker-confirmed partial close", closed_volume=closed, remaining_volume=broker_volume)
@@ -8158,6 +8162,13 @@ class AccountEngine:
                               and str(p.get("strategy", "scalp")).lower() == mode]
             if len(strategy_open) >= strategy_max_positions_for(settings, mode):
                 break
+            status["scan_stage"] = "preparing_entry"
+            status["last_entry_result"] = {
+                "status": "preflight_started",
+                "symbol": str(sig.get("symbol", "")).upper(),
+                "side": str(sig.get("side", "")).lower(),
+                "at": int(self._clock()),
+            }
             outcome = self._try_open(sig, settings, equity, start, today)
             if outcome:
                 self.state["last_entry_rejection"] = outcome
@@ -8275,8 +8286,8 @@ class AccountEngine:
         spread = spread_cost_metrics(bid, ask, atr_value, target_atr)
         if spread is None: return self._reject(sig, "spread cost could not be calculated")
         # Scalp and Scalp Money do not reject entries solely for a high spread.
-        # Keep spread measurement for diagnostics and Scalp Money's adaptive
-        # risk/position sizing. Day and Swing retain their configured spread cap.
+        # Spread remains diagnostic for Scalp Money and does not alter its risk
+        # or configured position cap. Day and Swing retain their configured cap.
         if strategy not in ("scalp", "scalp_money") and spread["spread_atr_pct"] > float(exec_settings["max_spread_atr_pct"]):
             return self._reject(sig, f"spread {spread['spread_atr_pct']:.1f}% of ATR exceeds the {exec_settings['max_spread_atr_pct']:.1f}% limit")
         try:
