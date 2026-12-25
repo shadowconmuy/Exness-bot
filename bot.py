@@ -7933,8 +7933,20 @@ class AccountEngine:
                         invalid=(side=="buy" and ef<es) or (side=="sell" and ef>es)
                 except Exception: pass
                 closing=any(p.get("basket_closing") for p in live)
-                summary={"basket_id":basket_id,"symbol":live[0]["symbol"],"side":live[0]["side"],
-                    "positions":len(live),"volume":round(sum(float(p.get("lots",0) or 0) for p in live),4),
+                total_volume = sum(float(p.get("lots",0) or 0) for p in live)
+                weighted_entry = (sum(float(p.get("entry",0) or 0)*float(p.get("lots",0) or 0) for p in live)/total_volume) if total_volume>0 else 0.0
+                basket_symbol = str(live[0]["symbol"]).upper()
+                basket_side = str(live[0]["side"]).lower()
+                direction_sign = 1.0 if basket_side == "buy" else -1.0
+                currency_exposure = {}
+                if len(basket_symbol)==6 and basket_symbol.isalpha() and basket_symbol[:3] in _CASH_FX_CODES and basket_symbol[3:] in _CASH_FX_CODES:
+                    currency_exposure[basket_symbol[:3]] = round(total_volume*direction_sign,4)
+                    currency_exposure[basket_symbol[3:]] = round(-total_volume*direction_sign,4)
+                else:
+                    currency_exposure[basket_symbol] = round(total_volume*direction_sign,4)
+                summary={"basket_id":basket_id,"symbol":basket_symbol,"instruments":[basket_symbol],"side":basket_side,
+                    "positions":len(live),"volume":round(total_volume,4),"average_entry_price":round(weighted_entry,8),
+                    "currency_exposure_lots":currency_exposure,
                     "floating_pnl":round(floating,4),"risk_usd":round(risk,4),
                     "age_seconds":int(self._clock()-min(starts)) if starts else 0,"status":"open"}
                 if not (closing or expired or take or loss or invalid):
