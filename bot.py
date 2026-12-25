@@ -7842,12 +7842,91 @@ class AccountEngine:
                 self.state["last_management_error"] = "Scalp Money basket check failed: " + _redact_diagnostic_text(exc)
         return closing_ids, changed
 
-    def _manage(self, positions, broker_positions, equity):
+
+    def _manage_cash_baskets(self, positions, broker_by_id, equity):
+        """Manage CASH baskets only; broker position snapshots confirm each close."""
+        groups, closing_ids, changed = defaultdict(list), set(), False
+        for p in positions:
+            if str(p.get("strategy","")).lower() != "cash" or p.get("pending_close"): continue
+            if not p.get("basket_id") and str(p.get("side","")).lower() in ("buy","sell"):
+                opened = _fin(p.get("opened_at"), self._clock()) or self._clock()
+                p["basket_id"] = f"cash:{str(p.get('symbol','')).upper()}:{str(p.get('side')).lower()}"
+                p["basket_created_at"] = opened
+                p["basket_tp_rr"] = _fin(p.get("basket_tp_rr"),1.5) or 1.5
+                p["basket_max_loss_pct"] = _fin(p.get("basket_max_loss_pct"),2.0) or 2.0
+                changed = True
+            if p.get("basket_id"): groups[str(p["basket_id"])].append(p)
+        fx = _fin(self.state.get("account_currency_to_usd"),1.0) or 1.0
+        for basket_id,members in groups.items():
+            live=[p for p in members if str(p.get("id")) in broker_by_id]
+            if not live: continue
+            try:
+                starts=[_fin(p.get("basket_created_at") or p.get("opened_at")) for p in live]
+                starts=[x for x in starts if x and x>0]
+                holds=[int(p.get("max_hold_seconds") or 0) for p in live if int(p.get("max_hold_seconds") or 0)>0]
+                expired=bool(starts and holds and self._clock()-min(starts)>=min(holds))
+                floating=0.0
+                for p in live:
+                    row=broker_by_id[str(p.get("id"))]
+                    if any(row.get(k) is not None for k in ("profit","swap","commission")):
+                        floating += sum(_fin(row.get(k),0.0) or 0.0 for k in ("profit","swap","commission"))*fx
+                    else:
+                        tick=self.client.get_tick(str(p["symbol"]))
+                        price=float(tick["bid"] if str(p.get("side")).lower()=="buy" else tick["ask"])
+                        floating += pnl_usd(self.client,p["symbol"],p["side"],float(p["entry"]),price,float(p["lots"]))
+                risk=sum(max(0.0,_fin(p.get("risk_usd"),0.0) or 0.0) for p in live)
+                tp_rr=_fin(live[0].get("basket_tp_rr"),1.5) or 1.5
+                max_loss=equity*(_fin(live[0].get("basket_max_loss_pct"),2.0) or 2.0)/100.0
+                take=floating>=risk*tp_rr and risk>0
+                loss=floating<=-max_loss and max_loss>0
+                invalid=False
+                try:
+                    bars=cached(self.client,str(live[0]["symbol"]),"M15",70); c=[float(x["close"]) for x in bars]
+                    if len(c)>=55:
+                        ef,es=ema(c,20),ema(c,50); side=str(live[0].get("side","")).lower()
+                        invalid=(side=="buy" and ef<es) or (side=="sell" and ef>es)
+                except Exception: pass
+                closing=any(p.get("basket_closing") for p in live)
+                summary={"basket_id":basket_id,"symbol":live[0]["symbol"],"side":live[0]["side"],
+                    "positions":len(live),"volume":round(sum(float(p.get("lots",0) or 0) for p in live),4),
+                    "floating_pnl":round(floating,4),"risk_usd":round(risk,4),
+                    "age_seconds":int(self._clock()-min(starts)) if starts else 0,"status":"open"}
+                if not (closing or expired or take or loss or invalid):
+                    with contextlib.suppress(Exception): self.db.upsert_cash_basket(self.user_id,summary,self.account_label)
+                    continue
+                reason=("CASH basket maximum holding time" if expired else "CASH basket maximum loss" if loss else
+                        "CASH basket market invalidation" if invalid else "CASH basket take profit" if take else "CASH basket close retry")
+                for p in live:
+                    pid=str(p.get("id")); closing_ids.add(pid); p["basket_closing"]=True; changed=True
+                    try:
+                        self.client.close_position(pid,idempotency_key="cash-basket-"+hashlib.sha256((basket_id+pid).encode()).hexdigest()[:24])
+                        fresh=self.client.get_positions()
+                        if any(str(x.get("position_id",x.get("id"))) == pid for x in fresh if isinstance(x,dict)):
+                            p["basket_close_error"]="Broker still reports position open after close request"
+                            self.state["last_management_error"]=p["basket_close_error"]
+                        else:
+                            p["basket_close_confirmed_at"]=int(self._clock())
+                            self._record_management(p,reason,basket_id=basket_id,basket_pnl=round(floating,4),basket_risk=round(risk,4))
+                    except Exception as exc:
+                        p["basket_close_error"]=_redact_diagnostic_text(exc); self.state["last_management_error"]=p["basket_close_error"]
+                summary.update(status="closing",floating_pnl=round(floating,4),close_reason=reason)
+                with contextlib.suppress(Exception): self.db.upsert_cash_basket(self.user_id,summary,self.account_label)
+                with contextlib.suppress(Exception):
+                    self.db.record_cash_learning(self.user_id,self.account_label,self.state.get("account_mode","demo"),
+                        "basket_exit_decision",{"basket_id":basket_id,"symbol":live[0]["symbol"],"pnl":round(floating,4),"risk_usd":round(risk,4),"reason":reason})
+            except Exception as exc:
+                self.state["last_management_error"]="CASH basket management failed: "+_redact_diagnostic_text(exc)
+        return closing_ids,changed
+
+    def _manage(self, positions, broker_positions, equity):    def _manage(self, positions, broker_positions, equity):
         broker_by_id = {str(p.get("position_id", p.get("id"))): p for p in broker_positions}
         closing_ids, basket_changed = self._manage_scalp_money_baskets(positions, broker_by_id)
+        cash_closing_ids, cash_changed = self._manage_cash_baskets(positions, broker_by_id, equity)
+        closing_ids |= cash_closing_ids
+        basket_changed = basket_changed or cash_changed
         out = []
         for p in positions:
-            if p.get("pending_close") or self._stop.is_set() or str(p.get("id")) in closing_ids:
+            if p.get("pending_close") or self._stop.is_set() or str(p.get("id")) in closing_ids or (str(p.get("strategy", "")).lower() == "cash" and p.get("basket_id")):
                 out.append(p); continue
             item = broker_by_id.get(str(p.get("id")))
             if item is None:
@@ -9827,13 +9906,21 @@ async def multi_save_settings(account_label: str, r: MultiSettingsRequest, reque
     settings = dict(r.settings)
     settings.pop("max_trades_per_day", None)
     previous = app_database.get_settings(user["id"], label) or {}
-    allowed_strategies = ("scalp", "day", "swing", "scalp_money")
+    allowed_strategies = ("scalp", "day", "swing", "scalp_money", "cash")
     profile_fields = {
         "risk_per_trade": (0.001, 0.10), "max_positions": (1, 10), "daily_loss_limit_pct": (0.1, 20.0),
         "symbol_cooldown_seconds": (0, 7200),
         "max_spread_atr_pct": (1, 100), "max_atr_ratio_pct": (110, 1000),
         "max_slippage_atr_pct": (1, 50), "stop_loss_atr": (0.5, 8),
         "take_profit_atr": (0.5, 12),
+        "cash_max_basket_risk_pct": (0.1, 10.0),
+        "cash_max_basket_loss_pct": (0.1, 10.0),
+        "cash_basket_tp_rr": (0.5, 5.0),
+        "cash_grid_sensitivity": (0.5, 3.0),
+        "cash_min_entry_quality": (40.0, 95.0),
+        "cash_max_hold_minutes": (15, 1440),
+        "cash_min_strength_gap": (0.0, 2.0),
+        "cash_scan_batch_size": (4, 16),
     }
     profiles = dict(previous.get("strategy_profiles") or {})
     incoming_profiles = settings.get("strategy_profiles", {})
@@ -9851,7 +9938,7 @@ async def multi_save_settings(account_label: str, r: MultiSettingsRequest, reque
                 if not math.isfinite(value) or not bounds[0] <= value <= bounds[1]:
                     raise HTTPException(400, f"{strategy_name} {field} must be between {bounds[0]} and {bounds[1]}")
                 profile[field] = int(value) if field in ("max_positions", "symbol_cooldown_seconds") else value
-        for field in ("adaptive_learning", "learning_direction_override", "structure_confirmation"):
+        for field in ("adaptive_learning", "learning_direction_override", "structure_confirmation", "cash_auto_basket_management"):
             if field in incoming:
                 if not isinstance(incoming[field], bool):
                     raise HTTPException(400, f"{field} must be true or false")
@@ -9890,8 +9977,8 @@ async def multi_save_settings(account_label: str, r: MultiSettingsRequest, reque
             caps[mode_hint] = count
         settings["strategy_max_positions"] = _clamp_strategy_max_positions(caps)
     mode = str(settings.get("mode", "scalp")).lower()
-    if mode not in ("scalp", "scalp_money", "swing", "day"):
-        raise HTTPException(400, "Choose a supported strategy mode: scalp, scalp_money, swing or day")
+    if mode not in ("scalp", "scalp_money", "swing", "day", "cash"):
+        raise HTTPException(400, "Choose a supported strategy mode: scalp, scalp_money, swing, day or cash")
     if mode == "scalp_money":
         stage = str(settings.get("scalp_money_stage", "A")).upper()
         if stage not in ("A", "B", "C"):
@@ -9963,6 +10050,7 @@ async def multi_save_settings(account_label: str, r: MultiSettingsRequest, reque
     settings["risk_per_trade"] = risk
     settings["max_positions"] = count
     app_database.save_settings(user["id"], settings, label)
+    app_database.save_cash_config(user["id"], dict((settings.get("strategy_profiles") or {}).get("cash") or {}), label)
     return {"ok": True, "settings": settings, "effective": normalize_account_settings(settings)}
 
 
