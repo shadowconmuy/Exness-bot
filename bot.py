@@ -7335,7 +7335,7 @@ class AccountEngine:
         self._thread = None
         self._cycle_lock = threading.Lock()
         self._order_lock = threading.Lock()       # serializes the final risk check + broker submission
-        # All four strategy workers share one verified instrument universe per cycle.
+        # All five strategy workers share one verified instrument universe per cycle.
         # This avoids four concurrent Exness instrument-list/conditions sweeps.
         self._discovery_lock = threading.Lock()
         self._cycle_symbols = None
@@ -7942,6 +7942,7 @@ class AccountEngine:
                     continue
                 reason=("CASH basket maximum holding time" if expired else "CASH basket maximum loss" if loss else
                         "CASH basket market invalidation" if invalid else "CASH basket take profit" if take else "CASH basket close retry")
+                close_pending = False
                 for p in live:
                     pid=str(p.get("id")); closing_ids.add(pid); p["basket_closing"]=True; changed=True
                     try:
@@ -7950,12 +7951,14 @@ class AccountEngine:
                         if any(str(x.get("position_id",x.get("id"))) == pid for x in fresh if isinstance(x,dict)):
                             p["basket_close_error"]="Broker still reports position open after close request"
                             self.state["last_management_error"]=p["basket_close_error"]
+                            close_pending = True
                         else:
                             p["basket_close_confirmed_at"]=int(self._clock())
                             self._record_management(p,reason,basket_id=basket_id,basket_pnl=round(floating,4),basket_risk=round(risk,4))
                     except Exception as exc:
+                        close_pending = True
                         p["basket_close_error"]=_redact_diagnostic_text(exc); self.state["last_management_error"]=p["basket_close_error"]
-                summary.update(status="closing",floating_pnl=round(floating,4),close_reason=reason)
+                summary.update(status="closing" if close_pending else "closed",floating_pnl=round(floating,4),close_reason=reason)
                 with contextlib.suppress(Exception): self.db.upsert_cash_basket(self.user_id,summary,self.account_label)
                 with contextlib.suppress(Exception):
                     self.db.record_cash_learning(self.user_id,self.account_label,self.state.get("account_mode","demo"),
