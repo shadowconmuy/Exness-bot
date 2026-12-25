@@ -7964,7 +7964,7 @@ class AccountEngine:
                 self.state["last_management_error"]="CASH basket management failed: "+_redact_diagnostic_text(exc)
         return closing_ids,changed
 
-    def _manage(self, positions, broker_positions, equity):    def _manage(self, positions, broker_positions, equity):
+    def _manage(self, positions, broker_positions, equity):
         broker_by_id = {str(p.get("position_id", p.get("id"))): p for p in broker_positions}
         closing_ids, basket_changed = self._manage_scalp_money_baskets(positions, broker_by_id)
         cash_closing_ids, cash_changed = self._manage_cash_baskets(positions, broker_by_id, equity)
