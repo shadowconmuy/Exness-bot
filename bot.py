@@ -139,7 +139,7 @@ except ImportError:
 from collections import defaultdict, deque
 
 _al_LOCK = threading.RLock()
-_al_STRATEGIES = ("scalp", "day", "swing", "scalp_money")
+_al_STRATEGIES = ("scalp", "day", "swing", "scalp_money", "cash")
 _al_DEFAULTS = {"max_spread_atr_pct":25.0,"symbol_cooldown_minutes":3,"max_open_positions":3,"max_atr_ratio_pct":250.0,"currency_exposure_cap_pct":20.0,"max_slippage_atr_pct":10.0}
 _al_BOUNDS = {"max_spread_atr_pct":(1.0,100.0),"symbol_cooldown_minutes":(0,240),"max_open_positions":(1,10),"max_atr_ratio_pct":(110.0,1000.0),"currency_exposure_cap_pct":(0.05,20.0),"max_slippage_atr_pct":(1.0,50.0)}
 _al_MIN_SAMPLE, _al_WINDOW, _al_CONTEXT_MIN, _al_MAX_STORED = 30, 60, 24, 2000
@@ -205,19 +205,18 @@ _al_migrated_users = set()
 _al_migration_lock = threading.Lock()
 
 class LearningScope:
-    """Shared learning for one user across that user's DEMO and REAL accounts.
-    Trade ledgers remain account-specific; verified strategy outcomes and learning-decision
-    audits are pooled only within this user. The user ID remains part of every database key."""
-    __slots__ = ("user_id", "account_label", "learning_label")
-    def __init__(self, user_id, account_label):
+    """Per-user learning namespace. CASH has a private scope; existing strategies keep their prior scope."""
+    __slots__ = ("user_id", "account_label", "learning_label", "strategy")
+    def __init__(self, user_id, account_label, strategy=None):
         self.user_id = int(user_id)
         self.account_label = str(account_label)
-        self.learning_label = "__user_shared_learning__"
-        # Run the idempotent historical import once per user per process.
-        with _al_migration_lock:
-            if self.user_id not in _al_migrated_users:
-                app_database.migrate_user_learning_outcomes_to_shared(self.user_id, self.learning_label)
-                _al_migrated_users.add(self.user_id)
+        self.strategy = str(strategy or "").lower() or None
+        self.learning_label = "__cash_strategy_learning__" if self.strategy == "cash" else "__user_shared_learning__"
+        if self.strategy != "cash":
+            with _al_migration_lock:
+                if self.user_id not in _al_migrated_users:
+                    app_database.migrate_user_learning_outcomes_to_shared(self.user_id, self.learning_label)
+                    _al_migrated_users.add(self.user_id)
 
 def _al_state(src):
     """Per-strategy outcomes from the user's shared DEMO+REAL learning namespace."""
@@ -7087,7 +7086,7 @@ def _with_retry(fn, *, attempts=3, base_delay=0.5, sleep=time.sleep, stop=None):
     raise last if last is not None else BrokerTransientError("operation cancelled")
 
 
-STRATEGY_TIMEFRAME_SECONDS = {"scalp": 300, "scalp_money": 300, "day": 3600, "swing": 14400}
+STRATEGY_TIMEFRAME_SECONDS = {"scalp": 300, "scalp_money": 300, "day": 3600, "swing": 14400, "cash": 900}
 ACCOUNT_SETTING_DEFAULTS = {
     "mode": "scalp", "risk_per_trade": 0.005, "max_positions": 1, "daily_loss_limit_pct": 5.0,
     "symbol_cooldown_seconds": 180, "currency_exposure_cap_pct": 2.0,
@@ -7095,7 +7094,7 @@ ACCOUNT_SETTING_DEFAULTS = {
     "stop_loss_atr": 2.0, "take_profit_atr": 3.0, "learning_direction_override": True,
     "adaptive_learning": True, "structure_confirmation": False, "whitelist": ["EURUSD", "GBPUSD", "XAUUSD"],
     # Per-strategy open-position caps (1–10 each). Account hard ceiling remains HARD_MAX_OPEN_POSITIONS.
-    "strategy_max_positions": {"scalp": 2, "day": 2, "swing": 2, "scalp_money": 2},
+    "strategy_max_positions": {"scalp": 2, "day": 2, "swing": 2, "scalp_money": 2, "cash": 2},
     "strategy_profiles": {},
 }
 
@@ -7104,7 +7103,7 @@ def _clamp_strategy_max_positions(raw):
     defaults = dict(ACCOUNT_SETTING_DEFAULTS["strategy_max_positions"])
     src = raw if isinstance(raw, dict) else {}
     out = {}
-    for name in ("scalp", "day", "swing", "scalp_money"):
+    for name in ("scalp", "day", "swing", "scalp_money", "cash"):
         try:
             n = int(src.get(name, defaults.get(name, 2)))
         except (TypeError, ValueError, OverflowError):
@@ -7243,9 +7242,11 @@ class AccountEngine:
         self._discovery_checked = 0
         self._scan_symbol = None; self._scan_day = None; self._scan_offset = 0
         self._scalp_scan_offset = 0
+        self._cash_scan_offset = 0
         self._entries_blocked = ""                 # reason entries are blocked this cycle ('' = open)
         self._gate_state = {}                      # last learning-gate verdict per strategy (log on change)
         self.learning = LearningScope(self.user_id, self.account_label)
+        self.cash_learning = LearningScope(self.user_id, self.account_label, strategy="cash")
         self.state.setdefault("positions", []); self.state.setdefault("running", False)
         self.state.setdefault("cycles", 0)
         self.state.setdefault("strategy_running", {name: False for name in STRATEGY_TIMEFRAME_SECONDS})
@@ -7253,7 +7254,7 @@ class AccountEngine:
 
     # ---------------- lifecycle ----------------
     def start(self, strategy=None):
-        """Start the account supervisor and enable one strategy or all four strategy workers."""
+        """Start the account supervisor and enable one strategy or all five strategy workers."""
         allowed = tuple(STRATEGY_TIMEFRAME_SECONDS)
         if strategy is not None and str(strategy).lower() not in allowed:
             raise EngineStartRefused("Unknown strategy")
@@ -7493,7 +7494,7 @@ class AccountEngine:
                     status["scan_stage"] = "error"
                     status["scan_completed_at"] = int(self._clock())
                     self.state["last_error"] = status["last_error"]
-            with ThreadPoolExecutor(max_workers=min(4, len(active_names)),
+            with ThreadPoolExecutor(max_workers=min(5, len(active_names)),
                                     thread_name_prefix=f"strategy-{self.user_id}-{self.account_label}") as pool:
                 futures = {pool.submit(run_strategy, name): name for name in active_names}
                 for future in as_completed(futures):
@@ -7671,7 +7672,7 @@ class AccountEngine:
         self.db.append_trade(self.user_id, trade, self.account_label)
         if realized is not None:
             try:
-                _al_record_closed_trade(self.learning, trade)
+                _al_record_closed_trade(self.cash_learning if str(trade.get("strategy", "")).lower() == "cash" else self.learning, trade)
             except Exception as exc:
                 self.state["last_learning_error"] = type(exc).__name__
         return None
