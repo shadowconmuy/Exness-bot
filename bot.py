@@ -7948,7 +7948,13 @@ class AccountEngine:
                 symbol_hint = ",".join(str(x) for x in args[1][:5])
             status["signal_checks_started"] = int(status.get("signal_checks_started", 0) or 0) + 1
             try:
-                result = fn(*args)
+                # Signal generation is read-only, so a short retry is safe when
+                # Exness has a transient network failure. Order submissions are
+                # never routed through this retry helper.
+                result = _with_retry(
+                    lambda: fn(*args), attempts=2, base_delay=1.0,
+                    sleep=self._sleep, stop=self._stop
+                )
                 status["signal_checks_completed"] = int(status.get("signal_checks_completed", 0) or 0) + 1
                 status["last_signal_check_at"] = int(self._clock())
                 if not result:
