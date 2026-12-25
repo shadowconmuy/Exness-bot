@@ -3768,7 +3768,7 @@ def cash_currency_strength(client, symbols):
             continue
     return {currency: totals[currency] / max(1, counts[currency]) for currency in totals}
 
-def cash_sig(client, symbol, strength_map, existing_positions, settings):
+def cash_sig(client, symbol, strength_map, existing_positions, settings, equity):
     """CASH trend/structure signal with confirmation-gated ATR-adaptive grid additions."""
     sym = str(symbol or "").upper()
     candles = cached(client, sym, "M15", 120)
@@ -3805,9 +3805,20 @@ def cash_sig(client, symbol, strength_map, existing_positions, settings):
         _cur, measured = volatility_atr_baseline(candles, 14, 30, 5)
         if measured is not None and math.isfinite(float(measured)): ratio = float(measured)
     except Exception: pass
-    spacing = volatility * float(settings.get("cash_grid_sensitivity", 1.2)) * max(0.75,min(1.60,ratio/100.0)) * max(0.85,min(1.35,1.25-min(0.40,strength/100.0)))
     basket_id = f"cash:{sym}:{side}"
     members = [p for p in existing_positions if str(p.get("basket_id") or "") == basket_id and not p.get("pending_close")]
+    base_spacing = volatility * float(settings.get("cash_grid_sensitivity", 1.2))
+    volatility_factor = max(0.75, min(1.60, ratio/100.0))
+    trend_factor = max(0.85, min(1.35, 1.25-min(0.40,strength/100.0)))
+    momentum_factor = 1.0 + min(0.35, max(0.0, (55.0-momentum)/40.0) if side == "buy" else max(0.0, (momentum-45.0)/40.0))
+    obstacle_distance = max(0.0, (resistance-float(last["close"])) if side == "buy" else (float(last["close"])-support))
+    structure_factor = 1.0 + 0.20 * max(0.0, 1.0-obstacle_distance/max(volatility,1e-12))
+    basket_risk = sum(max(0.0,float(p.get("risk_usd",0) or 0)) for p in members)
+    basket_pnl = sum(float(p.get("pnl",p.get("unrealized_pnl",0)) or 0) for p in members)
+    max_basket_risk = max(1.0,float(equity)*float(settings.get("cash_max_basket_risk_pct",3.0))/100.0)
+    exposure_factor = 1.0 + min(0.50, 0.50*basket_risk/max_basket_risk)
+    floating_loss_factor = 1.0 + min(0.50, 0.25*max(0.0,-basket_pnl)/max(1.0,basket_risk))
+    spacing = base_spacing * volatility_factor * trend_factor * momentum_factor * structure_factor * exposure_factor * floating_loss_factor
     if any(str(p.get("side","")).lower() != side for p in existing_positions
            if str(p.get("symbol","")).upper() == sym and not p.get("pending_close")): return None
     if members:
@@ -7774,6 +7785,12 @@ class AccountEngine:
         if realized is not None:
             try:
                 _al_record_closed_trade(self.cash_learning if str(trade.get("strategy", "")).lower() == "cash" else self.learning, trade)
+                if str(trade.get("strategy", "")).lower() == "cash":
+                    self.db.record_cash_learning(self.user_id, self.account_label, self.state.get("account_mode", "demo"),
+                        "verified_trade_close", {"symbol": trade.get("symbol"), "side": trade.get("side"),
+                        "pnl": trade.get("pnl"), "r_multiple": trade.get("r_multiple"),
+                        "holding_seconds": max(0, int(self._clock()-float(p.get("opened_at",self._clock()) or self._clock()))),
+                        "setup_type": trade.get("setup_type"), "reason": trade.get("reason")})
             except Exception as exc:
                 self.state["last_learning_error"] = type(exc).__name__
         return None
@@ -8339,7 +8356,7 @@ class AccountEngine:
                 cash_positions = [p for p in positions if str(p.get("strategy", "")).lower() == "cash" and not p.get("pending_close")]
                 for symbol in batch:
                     if self._stop.is_set(): break
-                    sig = safely(cash_sig, self.client, symbol, strength_map, cash_positions, settings)
+                    sig = safely(cash_sig, self.client, symbol, strength_map, cash_positions, settings, equity)
                     if sig: signals.append(sig)
                 signals.sort(key=lambda x: float(x.get("quality_score", 0) or 0), reverse=True)
                 status["scanner_batch"] = list(batch)
@@ -8390,6 +8407,12 @@ class AccountEngine:
             }
             outcome = self._try_open(sig, settings, equity, start, today)
             if outcome:
+                if mode == "cash":
+                    with contextlib.suppress(Exception):
+                        self.db.record_cash_learning(self.user_id, self.account_label, check.mode,
+                            "entry_rejected", {"symbol": sig.get("symbol"), "side": sig.get("side"),
+                            "reason": outcome.get("reason"), "quality_score": sig.get("quality_score"),
+                            "grid_level": sig.get("grid_level"), "grid_spacing": sig.get("grid_spacing")})
                 self.state["last_entry_rejection"] = outcome
                 status["last_entry_rejection"] = outcome
                 reason = str(outcome.get("reason") or "unspecified rejection")
@@ -8770,6 +8793,13 @@ class AccountEngine:
         self.state["positions"] = stored
         strategy_status = self.state.setdefault("strategy_status", {}).setdefault(str(plan.get("strategy", "")).lower(), {})
         strategy_status["entry_fills_confirmed"] = int(strategy_status.get("entry_fills_confirmed", 0) or 0) + 1
+        if str(plan.get("strategy", "")).lower() == "cash":
+            with contextlib.suppress(Exception):
+                self.db.record_cash_learning(self.user_id, self.account_label, self.state.get("account_mode", "demo"),
+                    "entry_fill", {"symbol": symbol, "side": side, "basket_id": plan.get("basket_id"),
+                    "lots": float(filled), "risk_usd": float(position.get("risk_usd", 0) or 0),
+                    "grid_level": plan.get("cash_grid_level"), "grid_spacing": plan.get("cash_grid_spacing"),
+                    "currency_strength": plan.get("cash_strength_snapshot"), "quality_score": sig.get("quality_score")})
         strategy_status["last_entry_result"] = {
             "status": "broker_fill_confirmed",
             "symbol": symbol,
