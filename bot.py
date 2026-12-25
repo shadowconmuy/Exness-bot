@@ -3749,7 +3749,7 @@ def cash_category_allowed(client, symbol, settings):
         category = "forex" if len(sym) == 6 and sym.isalpha() and sym[:3] in _CASH_FX_CODES and sym[3:] in _CASH_FX_CODES else "other"
     return category in selected
 
-def cash_currency_strength(client, symbols):def cash_currency_strength(client, symbols):
+def cash_currency_strength(client, symbols):
     """Relative currency strength from recent H1 returns across a broker-verified scan batch."""
     totals, counts = defaultdict(float), defaultdict(int)
     for symbol in symbols:
