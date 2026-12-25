@@ -7473,6 +7473,8 @@ class AccountEngine:
                               signals_found=0, entry_attempts=0, last_entry_rejection=None, last_error="",
                               entry_fills_confirmed=0, entry_rejections_by_reason={},
                               last_entry_signal=None, last_entry_result=None,
+                              discovery_stage="starting", discovery_complete=False,
+                              discovery_error="", discovery_last_symbol=None,
                               discovery_checked=0, discovery_cursor=0, discovery_total=0,
                               discovery_eligible_total=0, discovery_progress_pct=0.0,
                               account_eligible_symbols=0, session_open_symbols=0,
