@@ -207,11 +207,12 @@ _al_migration_lock = threading.Lock()
 class LearningScope:
     """Per-user learning namespace. CASH has a private scope; existing strategies keep their prior scope."""
     __slots__ = ("user_id", "account_label", "learning_label", "strategy")
-    def __init__(self, user_id, account_label, strategy=None):
+    def __init__(self, user_id, account_label, strategy=None, environment=None):
         self.user_id = int(user_id)
         self.account_label = str(account_label)
         self.strategy = str(strategy or "").lower() or None
-        self.learning_label = f"__cash_strategy_learning__:{self.account_label}" if self.strategy == "cash" else "__user_shared_learning__"
+        self.environment = str(environment or "").lower() or None
+        self.learning_label = f"__cash_strategy_learning__:{self.account_label}:{self.environment or 'unknown'}" if self.strategy == "cash" else "__user_shared_learning__"
         if self.strategy != "cash":
             with _al_migration_lock:
                 if self.user_id not in _al_migrated_users:
@@ -7344,7 +7345,9 @@ class AccountEngine:
         self._entries_blocked = ""                 # reason entries are blocked this cycle ('' = open)
         self._gate_state = {}                      # last learning-gate verdict per strategy (log on change)
         self.learning = LearningScope(self.user_id, self.account_label)
-        self.cash_learning = LearningScope(self.user_id, self.account_label, strategy="cash")
+        cash_meta = self.db.get_broker_account_meta(self.user_id, self.account_label) or {}
+        self.cash_learning = LearningScope(self.user_id, self.account_label, strategy="cash",
+                                           environment=cash_meta.get("account_mode", "unknown"))
         self.state.setdefault("positions", []); self.state.setdefault("running", False)
         self.state.setdefault("cycles", 0)
         self.state.setdefault("strategy_running", {name: False for name in STRATEGY_TIMEFRAME_SECONDS})
@@ -9910,9 +9913,9 @@ async def multi_account_performance(account_label: str, request: Request):
 
 @app.get("/api/accounts/{account_label}/learning")
 async def multi_account_learning(account_label: str, request: Request):
-    user, label, _meta = _owned_account(request, account_label)
+    user, label, meta = _owned_account(request, account_label)
     scope = LearningScope(user["id"], label)
-    cash_scope = LearningScope(user["id"], label, strategy="cash")
+    cash_scope = LearningScope(user["id"], label, strategy="cash", environment=meta.get("account_mode"))
     normal = _al_get_status(scope, _al_DEFAULTS)
     cash_status = _al_get_status(cash_scope, _al_DEFAULTS)
     normal["strategies"]["cash"] = cash_status["strategies"]["cash"]
@@ -9938,7 +9941,7 @@ async def multi_cash_status(account_label: str, request: Request):
     wins = [t for t in trades if float(t.get("pnl", 0) or 0) > 0]
     gross_loss = sum(abs(float(t.get("pnl", 0) or 0)) for t in trades if float(t.get("pnl", 0) or 0) < 0)
     realized = sum(float(t.get("pnl", 0) or 0) for t in trades)
-    cash_scope = LearningScope(user["id"], label, strategy="cash")
+    cash_scope = LearningScope(user["id"], label, strategy="cash", environment=_meta.get("account_mode"))
     score = _al_scorecard(cash_scope).get("cash", {})
     baskets = app_database.list_cash_baskets(user["id"], label)
     result = {"strategy": "cash", "running": bool((state.get("strategy_running") or {}).get("cash")),
@@ -9947,6 +9950,7 @@ async def multi_cash_status(account_label: str, request: Request):
         "realized_pnl": round(realized, 4), "win_rate_pct": round(100*len(wins)/len(trades), 2) if trades else None,
         "profit_factor": round(sum(max(0,float(t.get("pnl",0) or 0)) for t in trades)/gross_loss, 3) if gross_loss>0 else None,
         "trades": trades[:20], "learning": score, "baskets": baskets,
+        "max_drawdown": (score.get("money") or {}).get("max_drawdown"),
         "errors": status.get("last_error") or status.get("last_signal_error") or ""}
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     with contextlib.suppress(Exception):
@@ -11655,6 +11659,9 @@ _PORTAL_JS = r"""(function () {
     set("cash-basket-count",String(data.open_baskets||0));
     set("cash-floating",fmt(data.floating_pnl,2));
     set("cash-realized",fmt(data.realized_pnl,2));
+    set("cash-win-rate",data.win_rate_pct==null?"—":fmt(data.win_rate_pct,1)+"%");
+    set("cash-pf",data.profit_factor==null?"—":fmt(data.profit_factor,2));
+    set("cash-max-dd",data.max_drawdown==null?"—":fmt(data.max_drawdown,2));
     var st=data.status||{};
     set("cash-scanner-status","Scanner: "+String(st.scan_stage||"waiting")+" · "+String(st.candidate_symbols||0)+" candidates · "+String(st.signals_found||0)+" signals · "+String(st.entry_attempts||0)+" attempts · "+String(st.entry_fills_confirmed||0)+" broker-confirmed fills");
     var strength=st.currency_strength||{};
@@ -11665,7 +11672,7 @@ _PORTAL_JS = r"""(function () {
     var root=$("cash-basket-list");if(!root)return;root.innerHTML="";
     var groups={};(data.positions||[]).forEach(function(p){var id=String(p.basket_id||("cash:"+p.symbol+":"+p.side));(groups[id]||(groups[id]=[])).push(p);});
     var ids=Object.keys(groups);
-    if(!ids.length){root.appendChild(h("div",{"class":"empty",text:"No active CASH baskets."}));return;}
+    if(!ids.length){root.appendChild(h("div",{"class":"empty",text:"No active CASH baskets."}));}
     ids.forEach(function(id){
       var members=groups[id],pnl=members.reduce(function(a,p){return a+Number(p.pnl||p.unrealized_pnl||0);},0);
       var card=h("div",{"class":"panel",style:"margin-top:8px"},
@@ -11680,6 +11687,14 @@ _PORTAL_JS = r"""(function () {
         }})
       );root.appendChild(card);
     });
+    var history=$("cash-trade-history");
+    if(history){history.innerHTML="";var trades=(data.trades||[]).slice(0,10);
+      if(!trades.length)history.appendChild(h("div",{"class":"empty",text:"No CASH trades recorded."}));
+      trades.forEach(function(t){history.appendChild(h("div",{"class":"log-item"},
+        h("strong",{text:String(t.symbol||"—")+" · "+String(t.side||"").toUpperCase()}),
+        h("span",{text:fmt(t.pnl,2)+" · "+String(t.reason||"Closed")})
+      ));});
+    }
   }
 
   function applyStatus(st) {  function applyStatus(st) {
@@ -13004,10 +13019,11 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
     </div>
     <div class="panel" id="cash-strategy-panel" style="margin-top:14px">
       <div class="acct-head"><div><h3>CASH baskets &amp; scanner</h3><p class="muted">Live diagnostics and basket controls for CASH only.</p></div><span class="badge b-demo" id="cash-learning-status">LEARNING · COLLECTING</span></div>
-      <div class="grid4" id="cash-stats"><div class="stat"><div class="k">Open positions</div><div class="v" id="cash-open-count">0</div></div><div class="stat"><div class="k">Active baskets</div><div class="v" id="cash-basket-count">0</div></div><div class="stat"><div class="k">Floating P/L</div><div class="v" id="cash-floating">0</div></div><div class="stat"><div class="k">Realized P/L</div><div class="v" id="cash-realized">0</div></div></div>
+      <div class="grid4" id="cash-stats"><div class="stat"><div class="k">Open positions</div><div class="v" id="cash-open-count">0</div></div><div class="stat"><div class="k">Active baskets</div><div class="v" id="cash-basket-count">0</div></div><div class="stat"><div class="k">Floating P/L</div><div class="v" id="cash-floating">0</div></div><div class="stat"><div class="k">Realized P/L</div><div class="v" id="cash-realized">0</div></div><div class="stat"><div class="k">Win rate</div><div class="v" id="cash-win-rate">—</div></div><div class="stat"><div class="k">Profit factor</div><div class="v" id="cash-pf">—</div></div><div class="stat"><div class="k">Maximum drawdown</div><div class="v" id="cash-max-dd">—</div></div></div>
       <p class="muted" id="cash-scanner-status" style="margin-top:10px">Select an account to load CASH scanner status.</p>
       <p class="muted" id="cash-strength-status">Currency strength will appear when CASH scans FX markets.</p>
       <div id="cash-basket-list" class="stack-list"><div class="empty">No active CASH baskets.</div></div>
+      <h4 style="margin:14px 0 6px">Recent CASH trades</h4><div id="cash-trade-history" class="stack-list"><div class="empty">No CASH trades recorded.</div></div>
       <p class="muted" id="cash-diagnostics" style="margin-top:10px">CASH diagnostics unavailable.</p>
     </div>
     <div class="panel" id="scalp-money-panel">
