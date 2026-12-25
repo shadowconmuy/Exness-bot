@@ -8812,6 +8812,26 @@ class AccountEngine:
             position["risk"] = real_risk_usd / equity if equity > 0 else position.get("risk")
         position["slippage_atr_pct"] = slippage_pct
         stored = self.db.list_positions(self.user_id, self.account_label)
+        if str(plan.get("strategy", "")).lower() == "cash" and real_risk_usd is not None:
+            basket_id = str(plan.get("basket_id") or "")
+            existing_basket_risk = sum(max(0.0, _fin(x.get("risk_usd"),0.0) or 0.0) for x in stored
+                if str(x.get("strategy","")).lower()=="cash" and str(x.get("basket_id") or "")==basket_id)
+            basket_cap = equity * float(settings.get("cash_max_basket_risk_pct",3.0)) / 100.0
+            if existing_basket_risk + real_risk_usd > basket_cap + 1e-8:
+                try:
+                    self.client.close_position(str(broker_id), idempotency_key=f"cash-risk-cap-{key}")
+                    fresh = self.client.get_positions()
+                    if any(str(x.get("position_id",x.get("id"))) == str(broker_id) for x in fresh if isinstance(x,dict)):
+                        raise RuntimeError("broker still reports the over-cap CASH fill open")
+                    self.db.update_order_intent(self.user_id,self.account_label,key,"failed",
+                        position_id=str(broker_id),detail="CASH basket risk cap exceeded after broker fill")
+                    return self._reject(sig,"CASH fill was closed because actual broker fill risk exceeded the basket risk cap")
+                except Exception as close_error:
+                    self.db.update_order_intent(self.user_id,self.account_label,key,"unknown",
+                        position_id=str(broker_id),detail=json.dumps(plan,default=str))
+                    self.state["unresolved_order"] = key
+                    self._halt("CASH fill exceeded basket risk cap and broker close could not be confirmed: "+_redact_diagnostic_text(close_error))
+                    return self._reject(sig,"CASH over-cap fill is unresolved; account entries halted pending broker reconciliation")
         stored.append(position)
         try:
             self.db.replace_positions(self.user_id, stored, self.account_label)
