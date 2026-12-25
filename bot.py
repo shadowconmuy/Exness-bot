@@ -8182,7 +8182,7 @@ class AccountEngine:
         if mode not in STRATEGY_TIMEFRAME_SECONDS: return
         strategy_settings = dict(raw_settings or {})
         strategy_settings["mode"] = mode
-        settings = normalize_account_settings(strategy_settings)
+        settings = account_settings_for_strategy(strategy_settings, mode) if mode == "cash" else normalize_account_settings(strategy_settings)
         mode = settings["mode"]
         if not self.state.get("strategy_running", {}).get(mode, False):
             return
@@ -11452,7 +11452,8 @@ _PORTAL_JS = r"""(function () {
       call(base + '/data').then(function (data) { if (selectedLabel() === label) { S.data = data; applyAccountData(data); } }).catch(function () {}),
       call(base + '/performance').then(function (perf) { if (selectedLabel() === label) applyPerformance(perf); }).catch(function () {}),
       call(base + '/learning').then(function (learn) { if (selectedLabel() === label) { applyLearning(learn); renderLearningCentre(learn); } }).catch(function () {}),
-      call(base + '/status').then(function (st) { if (selectedLabel() === label) applyStatus(st); }).catch(function () {})
+      call(base + '/status').then(function (st) { if (selectedLabel() === label) applyStatus(st); }).catch(function () {}),
+      call(base + '/cash').then(function (cash) { if (selectedLabel() === label) renderCashPanel(cash, label); }).catch(function () {})
     ];
     await Promise.allSettled(jobs);
   }
@@ -11557,7 +11558,7 @@ _PORTAL_JS = r"""(function () {
   function renderStrategyPerformance(learn) {
     var table=$('strategy-performance-table'),body=table&&table.querySelector('tbody');if(!body)return;
     body.innerHTML='';
-    var score=learn&&learn.scorecard||{},names=['scalp','day','swing','scalp_money'];
+    var score=learn&&learn.scorecard||{},names=['scalp','day','swing','scalp_money','cash'];
     names.forEach(function(name){
       var c=score[name]||{},m=c.r_metrics||{},label=name==='scalp_money'?'Scalp Money':name.charAt(0).toUpperCase()+name.slice(1);
       var evidence=c.weak?'Needs review':(m.sample?'Evidence available':'Collecting data');
@@ -11577,7 +11578,7 @@ _PORTAL_JS = r"""(function () {
     if (!root || !log) return;
     renderStrategyPerformance(learn);
     var status = learn && learn.status || {}, strategies = status.strategies || {};
-    var score = learn && learn.scorecard || {}, names = ['scalp','day','swing','scalp_money'];
+    var score = learn && learn.scorecard || {}, names = ['scalp','day','swing','scalp_money','cash'];
     root.innerHTML = '';
     names.forEach(function (name) {
       var st = strategies[name] || {}, card = score[name] || {}, m = card.r_metrics || {};
@@ -11646,12 +11647,47 @@ _PORTAL_JS = r"""(function () {
     } finally {S.scannerInFlight=false;}
   }
 
-  function applyStatus(st) {
+
+  function renderCashPanel(data, label) {
+    if (!data) return;
+    var set=function(id,value){var el=$(id);if(el)el.textContent=value;};
+    set("cash-open-count",String((data.positions||[]).length));
+    set("cash-basket-count",String(data.open_baskets||0));
+    set("cash-floating",fmt(data.floating_pnl,2));
+    set("cash-realized",fmt(data.realized_pnl,2));
+    var st=data.status||{};
+    set("cash-scanner-status","Scanner: "+String(st.scan_stage||"waiting")+" · "+String(st.candidate_symbols||0)+" candidates · "+String(st.signals_found||0)+" signals · "+String(st.entry_attempts||0)+" attempts · "+String(st.entry_fills_confirmed||0)+" broker-confirmed fills");
+    var strength=st.currency_strength||{};
+    var keys=Object.keys(strength).sort(function(a,b){return Number(strength[b])-Number(strength[a]);}).slice(0,8);
+    set("cash-strength-status",keys.length?"Currency strength: "+keys.map(function(k){return k+" "+Number(strength[k]).toFixed(3);}).join(" · "):"Currency strength: collecting FX candle data.");
+    set("cash-learning-status","LEARNING · "+String((data.learning||{}).stored_trades||0)+" verified CASH closes");
+    set("cash-diagnostics",data.errors||st.last_error||st.last_signal_error||"No CASH strategy errors reported.");
+    var root=$("cash-basket-list");if(!root)return;root.innerHTML="";
+    var groups={};(data.positions||[]).forEach(function(p){var id=String(p.basket_id||("cash:"+p.symbol+":"+p.side));(groups[id]||(groups[id]=[])).push(p);});
+    var ids=Object.keys(groups);
+    if(!ids.length){root.appendChild(h("div",{"class":"empty",text:"No active CASH baskets."}));return;}
+    ids.forEach(function(id){
+      var members=groups[id],pnl=members.reduce(function(a,p){return a+Number(p.pnl||p.unrealized_pnl||0);},0);
+      var card=h("div",{"class":"panel",style:"margin-top:8px"},
+        h("div",{"class":"acct-head"},h("strong",{text:members[0].symbol+" · "+String(members[0].side||"").toUpperCase()}),
+          h("span",{"class":"muted",text:members.length+" positions · "+fmt(members.reduce(function(a,p){return a+Number(p.lots||0);},0),2)+" lots"})),
+        h("p",{"class":"muted",text:"Basket "+id+" · Floating P/L "+fmt(pnl,2)}),
+        h("button",{"class":"btn sm danger",type:"button",text:"Close CASH basket",onclick:async function(){
+          if(!confirm("Close only this CASH basket?"))return;
+          try{var result=await call("/api/accounts/"+encodeURIComponent(label)+"/cash/baskets/"+encodeURIComponent(id)+"/close","POST",{});
+            toast(result.ok?"CASH basket closed and broker-confirmed":"Close requested; broker still reports pending positions","warn");refreshAccountData();}
+          catch(e){toast(e.message,"err");}
+        }})
+      );root.appendChild(card);
+    });
+  }
+
+  function applyStatus(st) {  function applyStatus(st) {
     if (!st) return;
     if (st.settings) applyAccountData({ settings: st.settings });
     var active = st.strategy_running || (st.engine && st.engine.strategy_running) || {};
     var details = st.strategy_status || (st.engine && st.engine.strategy_status) || {};
-    ['scalp', 'day', 'swing', 'scalp_money'].forEach(function (name) {
+    ['scalp', 'day', 'swing', 'scalp_money', 'cash'].forEach(function (name) {
       var running = !!active[name];
       var detail = details[name] || {};
       var controlState = String(detail.control_state || (running ? 'running' : 'paused')).toLowerCase();
@@ -11661,9 +11697,9 @@ _PORTAL_JS = r"""(function () {
         el.className = running ? 'badge b-run' : (controlState === 'ended' ? 'badge b-stop' : 'muted');
       });
     });
-    var labels = ['Scalp', 'Day', 'Swing', 'Scalp Money'];
+    var labels = ['Scalp', 'Day', 'Swing', 'Scalp Money', 'CASH'];
     $('ov-strategy').textContent = labels.map(function (label, i) {
-      var key = ['scalp', 'day', 'swing', 'scalp_money'][i];
+      var key = ['scalp', 'day', 'swing', 'scalp_money', 'cash'][i];
       return label + ': ' + (active[key] ? 'RUNNING' : 'PAUSED');
     }).join(' · ');
   }
@@ -11932,7 +11968,11 @@ _PORTAL_JS = r"""(function () {
       symbol_cooldown_seconds: mode === "swing" ? 1200 : mode === "day" ? 600 : 180,
       stop_loss_atr: 2, take_profit_atr: 3, max_spread_atr_pct: 20,
       max_atr_ratio_pct: 250, max_slippage_atr_pct: 10, adaptive_learning: true,
-      learning_direction_override: true, structure_confirmation: false };
+      learning_direction_override: true, structure_confirmation: false,
+      cash_max_basket_risk_pct: 3, cash_max_basket_loss_pct: 2, cash_basket_tp_rr: 1.5,
+      cash_grid_sensitivity: 1.2, cash_min_entry_quality: 55, cash_max_hold_minutes: 240,
+      cash_min_strength_gap: 0.02, cash_scan_batch_size: 12,
+      cash_categories: ["forex","metals","indices","energies","crypto","other"] };
     Object.keys(p).forEach(function (k) { defaults[k] = p[k]; });
     var caps = (S.settings && S.settings.strategy_max_positions) || {};
     defaults.max_positions = p.max_positions != null ? p.max_positions : (caps[mode] || defaults.max_positions);
@@ -12001,6 +12041,13 @@ _PORTAL_JS = r"""(function () {
     $("sp-adaptive").checked = p.adaptive_learning !== false;
     $("sp-direction").checked = p.learning_direction_override !== false;
     $("sp-structure").checked = p.structure_confirmation === true;
+    var cashFields = $("sp-cash-settings"); if (cashFields) cashFields.style.display = mode === "cash" ? "grid" : "none";
+    var cashMap = {"sp-cash-basket-risk":p.cash_max_basket_risk_pct || 3,"sp-cash-basket-loss":p.cash_max_basket_loss_pct || 2,
+      "sp-cash-tp":p.cash_basket_tp_rr || 1.5,"sp-cash-grid":p.cash_grid_sensitivity || 1.2,
+      "sp-cash-quality":p.cash_min_entry_quality || 55,"sp-cash-hold":p.cash_max_hold_minutes || 240,
+      "sp-cash-strength":p.cash_min_strength_gap == null ? 0.02 : p.cash_min_strength_gap};
+    Object.keys(cashMap).forEach(function(id){if($(id))$(id).value=cashMap[id];});
+    if ($("sp-cash-categories")) $("sp-cash-categories").value = (p.cash_categories || ["forex","metals","indices","energies","crypto","other"]).join(",");
     var watchField = $("sp-swing-watchlist-field");
     if (watchField) watchField.style.display = mode === "swing" ? "block" : "none";
     S.swingWatchlist = Array.isArray(S.settings && S.settings.swing_watchlist) ?
@@ -12031,6 +12078,18 @@ _PORTAL_JS = r"""(function () {
       learning_direction_override: $("sp-direction").checked,
       structure_confirmation: $("sp-structure").checked
     };
+    if (mode === "cash") Object.assign(p, {
+      cash_max_basket_risk_pct:Number($("sp-cash-basket-risk").value),
+      cash_max_basket_loss_pct:Number($("sp-cash-basket-loss").value),
+      cash_basket_tp_rr:Number($("sp-cash-tp").value),
+      cash_grid_sensitivity:Number($("sp-cash-grid").value),
+      cash_min_entry_quality:Number($("sp-cash-quality").value),
+      cash_max_hold_minutes:Number($("sp-cash-hold").value),
+      cash_min_strength_gap:Number($("sp-cash-strength").value),
+      cash_scan_batch_size:12,
+      cash_categories:String($("sp-cash-categories").value||"").split(",").map(function(x){return x.trim().toLowerCase();}).filter(Boolean),
+      cash_auto_basket_management:true
+    });
     if (!isFinite(p.risk_per_trade) || p.risk_per_trade < 0.001 || p.risk_per_trade > 0.10 ||
         !Number.isInteger(p.max_positions) || p.max_positions < 1 || p.max_positions > 10 ||
         !isFinite(p.daily_loss_limit_pct) || p.daily_loss_limit_pct < 0.1 || p.daily_loss_limit_pct > 20 ||
@@ -12038,7 +12097,12 @@ _PORTAL_JS = r"""(function () {
         p.stop_loss_atr < 0.5 || p.stop_loss_atr > 8 || p.take_profit_atr < 0.5 || p.take_profit_atr > 12 ||
         p.max_spread_atr_pct < 1 || p.max_spread_atr_pct > 100 ||
         p.max_atr_ratio_pct < 110 || p.max_atr_ratio_pct > 1000 ||
-        p.max_slippage_atr_pct < 1 || p.max_slippage_atr_pct > 50) {
+        p.max_slippage_atr_pct < 1 || p.max_slippage_atr_pct > 50 ||
+        (mode === "cash" && (p.cash_max_basket_risk_pct < 0.1 || p.cash_max_basket_risk_pct > 10 ||
+         p.cash_max_basket_loss_pct < 0.1 || p.cash_max_basket_loss_pct > 10 || p.cash_basket_tp_rr < 0.5 || p.cash_basket_tp_rr > 5 ||
+         p.cash_grid_sensitivity < 0.5 || p.cash_grid_sensitivity > 3 || p.cash_min_entry_quality < 40 || p.cash_min_entry_quality > 95 ||
+         p.cash_max_hold_minutes < 15 || p.cash_max_hold_minutes > 1440 || p.cash_min_strength_gap < 0 || p.cash_min_strength_gap > 2 ||
+         !p.cash_categories.length || p.cash_categories.some(function(x){return ["forex","metals","indices","energies","crypto","other"].indexOf(x)<0;})))) {
       toast("Check the values. Per-trade risk is capped at 10% and positions at 10 per strategy.", "err"); return;
     }
     var profiles = Object.assign({}, (S.settings && S.settings.strategy_profiles) || {});
@@ -12889,6 +12953,7 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
         <div class="strategy-card" data-mode="day"><div class="name">Day Trading</div><div class="desc">Intraday holds with session-aware filters and wider cooldowns.</div><div class="row"><button class="btn sm" data-set-mode="day" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="day" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="day" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="day" type="button">End</button><span class="muted" data-strategy-status="day">Stopped</span></div></div>
         <div class="strategy-card" data-mode="swing"><div class="name">Swing Trading</div><div class="desc">Multi-bar trend following with ADX and higher timeframe context.</div><div class="row"><button class="btn sm" data-set-mode="swing" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="swing" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="swing" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="swing" type="button">End</button><span class="muted" data-strategy-status="swing">Stopped</span></div></div>
         <div class="strategy-card" data-mode="scalp_money"><div class="name">Scalp Money</div><div class="desc">Independent multi-stage strategy (A / B / C) with its own learning and basket logic.</div><div class="row"><button class="btn sm" data-set-mode="scalp_money" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="scalp_money" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="scalp_money" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="scalp_money" type="button">End</button><span class="muted" data-strategy-status="scalp_money">Stopped</span></div></div>
+        <div class="strategy-card" data-mode="cash"><div class="name">CASH</div><div class="desc">Independent multi-market strength and adaptive-grid basket strategy with separate risk and learning.</div><div class="row"><button class="btn sm" data-set-mode="cash" type="button">Settings</button><button class="btn sm" data-strategy-action="start" data-strategy="cash" type="button">Start</button><button class="btn sm ghost" data-strategy-action="stop" data-strategy="cash" type="button">Pause</button><button class="btn sm danger" data-strategy-action="end" data-strategy="cash" type="button">End</button><span class="muted" data-strategy-status="cash">Stopped</span></div></div>
       </div>
       <div class="panel" style="margin-top:14px">
         <div class="acct-head"><div><h3>Individual strategy settings</h3><p class="muted">Each strategy saves its own configuration to this account.</p></div><span class="badge b-demo">ACCOUNT-SCOPED</span></div>
@@ -12897,6 +12962,7 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
           <button class="btn sm ghost" type="button" data-profile-mode="day">Day</button>
           <button class="btn sm ghost" type="button" data-profile-mode="swing">Swing</button>
           <button class="btn sm ghost" type="button" data-profile-mode="scalp_money">Scalp Money</button>
+          <button class="btn sm ghost" type="button" data-profile-mode="cash">CASH</button>
         </div>
         <form id="form-strategy-profile" class="fgrid" novalidate>
           <div class="f"><label for="sp-risk">Risk per trade (%)</label><input id="sp-risk" type="number" min="0.1" max="10" step="0.1" value="1"></div>
@@ -12920,10 +12986,29 @@ _PORTAL_TEMPLATE = r"""<!doctype html>
           <div class="f"><label class="toggle"><span>Adaptive learning</span><input id="sp-adaptive" type="checkbox" checked></label></div>
           <div class="f"><label class="toggle"><span>Learning direction override</span><input id="sp-direction" type="checkbox" checked></label></div>
           <div class="f"><label class="toggle"><span>Structure confirmation</span><input id="sp-structure" type="checkbox"></label></div>
+          <div id="sp-cash-settings" class="fgrid" style="grid-column:1/-1;display:none">
+            <div class="f"><label for="sp-cash-basket-risk">Maximum basket risk (% equity)</label><input id="sp-cash-basket-risk" type="number" min="0.1" max="10" step="0.1" value="3"></div>
+            <div class="f"><label for="sp-cash-basket-loss">Maximum basket loss (% equity)</label><input id="sp-cash-basket-loss" type="number" min="0.1" max="10" step="0.1" value="2"></div>
+            <div class="f"><label for="sp-cash-tp">Basket take-profit (R)</label><input id="sp-cash-tp" type="number" min="0.5" max="5" step="0.1" value="1.5"></div>
+            <div class="f"><label for="sp-cash-grid">Grid sensitivity (ATR multiplier)</label><input id="sp-cash-grid" type="number" min="0.5" max="3" step="0.1" value="1.2"></div>
+            <div class="f"><label for="sp-cash-quality">Minimum entry quality</label><input id="sp-cash-quality" type="number" min="40" max="95" step="1" value="55"></div>
+            <div class="f"><label for="sp-cash-hold">Maximum basket holding (minutes)</label><input id="sp-cash-hold" type="number" min="15" max="1440" step="15" value="240"></div>
+            <div class="f"><label for="sp-cash-strength">Minimum currency-strength gap (%)</label><input id="sp-cash-strength" type="number" min="0" max="2" step="0.01" value="0.02"></div>
+            <div class="f"><label for="sp-cash-categories">Instrument categories (comma-separated)</label><input id="sp-cash-categories" type="text" value="forex,metals,indices,energies,crypto,other"></div>
+            <p class="muted" style="grid-column:1/-1">Grid additions require adverse ATR spacing and a fresh directional confirmation. CASH uses currency strength for FX and trend/structure analysis for other broker-supported instruments.</p>
+          </div>
           <div class="f" style="align-self:end"><button class="btn" type="submit">Save this strategy's settings</button></div>
         </form>
         <p class="muted" id="sp-help" style="margin-top:10px">Risk controls remain subject to the server's hard safety limits.</p>
       </div>
+    </div>
+    <div class="panel" id="cash-strategy-panel" style="margin-top:14px">
+      <div class="acct-head"><div><h3>CASH baskets &amp; scanner</h3><p class="muted">Live diagnostics and basket controls for CASH only.</p></div><span class="badge b-demo" id="cash-learning-status">LEARNING · COLLECTING</span></div>
+      <div class="grid4" id="cash-stats"><div class="stat"><div class="k">Open positions</div><div class="v" id="cash-open-count">0</div></div><div class="stat"><div class="k">Active baskets</div><div class="v" id="cash-basket-count">0</div></div><div class="stat"><div class="k">Floating P/L</div><div class="v" id="cash-floating">0</div></div><div class="stat"><div class="k">Realized P/L</div><div class="v" id="cash-realized">0</div></div></div>
+      <p class="muted" id="cash-scanner-status" style="margin-top:10px">Select an account to load CASH scanner status.</p>
+      <p class="muted" id="cash-strength-status">Currency strength will appear when CASH scans FX markets.</p>
+      <div id="cash-basket-list" class="stack-list"><div class="empty">No active CASH baskets.</div></div>
+      <p class="muted" id="cash-diagnostics" style="margin-top:10px">CASH diagnostics unavailable.</p>
     </div>
     <div class="panel" id="scalp-money-panel">
       <h3>Scalp Money stage</h3>
