@@ -39,7 +39,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 VERIFIED_PNL_STATUS = "broker_realized_net"
 STRATEGIES = ("scalp", "day", "swing", "scalp_money")
 
@@ -549,6 +549,36 @@ def _mig_v4_auth_flow(conn):
         name TEXT PRIMARY KEY, value TEXT NOT NULL, updated_by INTEGER,
         updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
 
+
+def _mig_v5_cash_strategy(conn):
+    """Additive, account-scoped CASH strategy storage. Existing trading rows are untouched."""
+    conn.execute("""CREATE TABLE IF NOT EXISTS cash_strategy_configs (
+        user_id INTEGER NOT NULL, account_label TEXT NOT NULL, config_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY(user_id,account_label),
+        FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS cash_baskets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, account_label TEXT NOT NULL,
+        basket_id TEXT NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open', basket_json TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(user_id,account_label,basket_id),
+        FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE)""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cash_baskets_scope ON cash_baskets(user_id,account_label,status)")
+    conn.execute("""CREATE TABLE IF NOT EXISTS cash_learning_records (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, account_label TEXT NOT NULL,
+        environment TEXT NOT NULL, record_type TEXT NOT NULL, symbol TEXT, basket_id TEXT,
+        record_json TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE)""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cash_learning_scope ON cash_learning_records(user_id,account_label,environment,id)")
+    conn.execute("""CREATE TABLE IF NOT EXISTS cash_performance_stats (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, account_label TEXT NOT NULL,
+        trading_date TEXT NOT NULL, stats_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(user_id,account_label,trading_date),
+        FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE)""")
+
 # Ordered, idempotent, recorded in schema_migrations. Keys are permanent identifiers.
 MIGRATIONS = (
     ("legacy_columns_v1", _mig_legacy_columns),
@@ -557,6 +587,7 @@ MIGRATIONS = (
     ("v3_controls_orders_learning_audit", _mig_v3_controls_orders_learning_audit),
     ("v3_user_role_hygiene", _mig_v3_user_role_hygiene),
     ("v4_auth_flow", _mig_v4_auth_flow),
+    ("v5_cash_strategy", _mig_v5_cash_strategy),
 )
 
 
@@ -1177,6 +1208,106 @@ def delete_broker_credentials(user_id, account_label="primary"):
             conn.execute(f"DELETE FROM {table} WHERE user_id=? AND account_label=?", (uid, label))
     audit("broker_account_removed", uid, label)
 
+
+
+# ----------------------------------------------------------------------------
+# CASH strategy persistence (all records are scoped to authenticated user + broker account)
+# ----------------------------------------------------------------------------
+def get_cash_config(user_id, account_label="primary"):
+    uid, label = _scope(user_id, account_label)
+    with _reader() as conn:
+        row = conn.execute("SELECT config_json FROM cash_strategy_configs WHERE user_id=? AND account_label=?",
+                           (uid, label)).fetchone()
+    return _loads(row["config_json"]) if row else {}
+
+def save_cash_config(user_id, config, account_label="primary"):
+    uid, label = _scope(user_id, account_label)
+    if not isinstance(config, dict):
+        raise ValueError("CASH config must be an object")
+    payload = _json(config)
+    with transaction() as conn:
+        conn.execute("""INSERT INTO cash_strategy_configs(user_id,account_label,config_json)
+            VALUES(?,?,?) ON CONFLICT(user_id,account_label) DO UPDATE SET
+            config_json=excluded.config_json,updated_at=CURRENT_TIMESTAMP""", (uid, label, payload))
+    return config
+
+def upsert_cash_basket(user_id, basket, account_label="primary"):
+    uid, label = _scope(user_id, account_label)
+    if not isinstance(basket, dict) or not basket.get("basket_id") or not basket.get("symbol"):
+        raise ValueError("CASH basket requires basket_id and symbol")
+    basket_id = str(basket["basket_id"])[:160]
+    symbol = str(basket["symbol"]).upper()[:32]
+    side = str(basket.get("side", "")).lower()
+    if side not in ("buy", "sell"):
+        raise ValueError("CASH basket side must be buy or sell")
+    payload = _json(basket)
+    with transaction() as conn:
+        conn.execute("""INSERT INTO cash_baskets(user_id,account_label,basket_id,symbol,side,status,basket_json)
+            VALUES(?,?,?,?,?,?,?) ON CONFLICT(user_id,account_label,basket_id) DO UPDATE SET
+            symbol=excluded.symbol,side=excluded.side,status=excluded.status,basket_json=excluded.basket_json,
+            updated_at=CURRENT_TIMESTAMP""",
+            (uid, label, basket_id, symbol, side, str(basket.get("status", "open"))[:24], payload))
+    return basket
+
+def list_cash_baskets(user_id, account_label="primary", status=None):
+    uid, label = _scope(user_id, account_label)
+    with _reader() as conn:
+        if status:
+            rows = conn.execute("""SELECT basket_json FROM cash_baskets
+                WHERE user_id=? AND account_label=? AND status=? ORDER BY id DESC""",
+                (uid, label, str(status))).fetchall()
+        else:
+            rows = conn.execute("""SELECT basket_json FROM cash_baskets
+                WHERE user_id=? AND account_label=? ORDER BY id DESC""", (uid, label)).fetchall()
+    return [_loads(row["basket_json"]) for row in rows]
+
+def record_cash_learning(user_id, account_label, environment, record_type, record):
+    uid, label = _scope(user_id, account_label)
+    if not isinstance(record, dict):
+        raise ValueError("CASH learning record must be an object")
+    env = str(environment or "").lower()
+    if env not in ("demo", "live"):
+        raise ValueError("CASH learning environment must be demo or live")
+    kind = str(record_type or "observation")[:48]
+    with transaction() as conn:
+        conn.execute("""INSERT INTO cash_learning_records
+            (user_id,account_label,environment,record_type,symbol,basket_id,record_json)
+            VALUES(?,?,?,?,?,?,?)""",
+            (uid, label, env, kind, str(record.get("symbol") or "")[:32] or None,
+             str(record.get("basket_id") or "")[:160] or None, _json(record)))
+
+def list_cash_learning(user_id, account_label="primary", environment=None, limit=200):
+    uid, label = _scope(user_id, account_label)
+    limit = max(1, min(int(limit), 2000))
+    with _reader() as conn:
+        if environment:
+            rows = conn.execute("""SELECT record_json FROM cash_learning_records
+                WHERE user_id=? AND account_label=? AND environment=? ORDER BY id DESC LIMIT ?""",
+                (uid, label, str(environment).lower(), limit)).fetchall()
+        else:
+            rows = conn.execute("""SELECT record_json FROM cash_learning_records
+                WHERE user_id=? AND account_label=? ORDER BY id DESC LIMIT ?""",
+                (uid, label, limit)).fetchall()
+    return [_loads(row["record_json"]) for row in rows]
+
+def save_cash_performance(user_id, account_label, trading_date, stats):
+    uid, label = _scope(user_id, account_label)
+    if not isinstance(stats, dict):
+        raise ValueError("CASH performance stats must be an object")
+    with transaction() as conn:
+        conn.execute("""INSERT INTO cash_performance_stats(user_id,account_label,trading_date,stats_json)
+            VALUES(?,?,?,?) ON CONFLICT(user_id,account_label,trading_date) DO UPDATE SET
+            stats_json=excluded.stats_json,updated_at=CURRENT_TIMESTAMP""",
+            (uid, label, str(trading_date)[:10], _json(stats)))
+
+def list_cash_performance(user_id, account_label="primary", limit=90):
+    uid, label = _scope(user_id, account_label)
+    limit = max(1, min(int(limit), 365))
+    with _reader() as conn:
+        rows = conn.execute("""SELECT trading_date,stats_json FROM cash_performance_stats
+            WHERE user_id=? AND account_label=? ORDER BY trading_date DESC LIMIT ?""",
+            (uid, label, limit)).fetchall()
+    return [{"trading_date": row["trading_date"], "stats": _loads(row["stats_json"])} for row in rows]
 
 # ----------------------------------------------------------------------------
 # Account-scoped trading data
