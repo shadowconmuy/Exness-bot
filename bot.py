@@ -3723,6 +3723,82 @@ def scalp_money_sig(client, sym, stage=None):
 
 
 
+
+_CASH_FX_CODES = {"USD","EUR","GBP","JPY","CHF","CAD","AUD","NZD","NOK","SEK","DKK","PLN","SGD","HKD","CNH","MXN","ZAR","ILS","THB"}
+
+def cash_currency_strength(client, symbols):
+    """Relative currency strength from recent H1 returns across a broker-verified scan batch."""
+    totals, counts = defaultdict(float), defaultdict(int)
+    for symbol in symbols:
+        sym = str(symbol or "").upper()
+        if len(sym) != 6 or not sym.isalpha() or sym[:3] not in _CASH_FX_CODES or sym[3:] not in _CASH_FX_CODES:
+            continue
+        try:
+            candles = cached(client, sym, "H1", 40)
+            closes = [float(x["close"]) for x in candles]
+            if len(closes) < 14 or closes[-14] <= 0: continue
+            move = (closes[-1] / closes[-14] - 1.0) * 100.0
+            if not math.isfinite(move): continue
+            totals[sym[:3]] += move; counts[sym[:3]] += 1
+            totals[sym[3:]] -= move; counts[sym[3:]] += 1
+        except Exception:
+            continue
+    return {currency: totals[currency] / max(1, counts[currency]) for currency in totals}
+
+def cash_sig(client, symbol, strength_map, existing_positions, settings):
+    """CASH trend/structure signal with confirmation-gated ATR-adaptive grid additions."""
+    sym = str(symbol or "").upper()
+    candles = cached(client, sym, "M15", 120)
+    if len(candles) < 60: return None
+    closes = [float(x["close"]) for x in candles]
+    fast, slow = ema(closes, 20), ema(closes, 50)
+    momentum, strength, volatility = rsi(closes, 14), adx(candles, 14), atr(candles, 14)
+    if not all(math.isfinite(x) for x in (fast, slow, momentum, strength, volatility)) or volatility <= 0: return None
+    last, prev = candles[-1], candles[-2]
+    prior = candles[-21:-1]
+    if len(prior) < 20: return None
+    resistance = max(float(x["high"]) for x in prior)
+    support = min(float(x["low"]) for x in prior)
+    is_fx = len(sym) == 6 and sym.isalpha() and sym[:3] in _CASH_FX_CODES and sym[3:] in _CASH_FX_CODES
+    gap = (float(strength_map.get(sym[:3], 0.0)) - float(strength_map.get(sym[3:], 0.0))) if is_fx else 0.0
+    min_gap = float(settings.get("cash_min_strength_gap", 0.02))
+    up = fast > slow and float(last["close"]) > fast and momentum >= 51 and strength >= 14
+    down = fast < slow and float(last["close"]) < fast and momentum <= 49 and strength >= 14
+    if is_fx:
+        up = up and gap >= min_gap
+        down = down and gap <= -min_gap
+    buy_ok = up and (float(last["close"]) > float(prev["high"]) or
+                     (float(last["low"]) <= fast + 0.20*volatility and float(last["close"]) > float(last["open"])))
+    sell_ok = down and (float(last["close"]) < float(prev["low"]) or
+                        (float(last["high"]) >= fast - 0.20*volatility and float(last["close"]) < float(last["open"])))
+    if not buy_ok and not sell_ok: return None
+    side = "buy" if buy_ok else "sell"
+    quality = min(95.0, 42.0 + min(25.0, strength*0.65) + min(12.0, abs(momentum-50)*0.6) +
+                  (min(12.0, abs(gap)*30.0) if is_fx else 6.0) +
+                  (4.0 if (float(last["close"]) > resistance if side == "buy" else float(last["close"]) < support) else 0.0))
+    if quality < float(settings.get("cash_min_entry_quality", 55.0)): return None
+    ratio = 100.0
+    try:
+        _cur, measured = volatility_atr_baseline(candles, 14, 30, 5)
+        if measured is not None and math.isfinite(float(measured)): ratio = float(measured)
+    except Exception: pass
+    spacing = volatility * float(settings.get("cash_grid_sensitivity", 1.2)) * max(0.75,min(1.60,ratio/100.0)) * max(0.85,min(1.35,1.25-min(0.40,strength/100.0)))
+    basket_id = f"cash:{sym}:{side}"
+    members = [p for p in existing_positions if str(p.get("basket_id") or "") == basket_id and not p.get("pending_close")]
+    if any(str(p.get("side","")).lower() != side for p in existing_positions
+           if str(p.get("symbol","")).upper() == sym and not p.get("pending_close")): return None
+    if members:
+        latest_entry = max(float(p.get("entry",0) or 0) for p in members)
+        adverse = latest_entry-float(last["close"]) if side=="buy" else float(last["close"])-latest_entry
+        if adverse < spacing: return None
+    key = json.dumps([sym,side,last.get("time",last.get("timestamp",last.get("from"))),last.get("open"),last.get("high"),last.get("low"),last.get("close")],separators=(",",":"),default=str)
+    signal_id = hashlib.sha256(key.encode()).hexdigest()[:24]
+    return {"symbol":sym,"side":side,"strategy":"cash","setup_type":"adaptive_grid_trend","atr":volatility,
+            "quality_score":round(quality,3),"signal_id":signal_id,"basket_id":basket_id,
+            "grid_level":len(members),"grid_spacing":spacing,"atr_ratio_pct":ratio,
+            "currency_strength":{"base":strength_map.get(sym[:3]) if is_fx else None,
+                                 "quote":strength_map.get(sym[3:]) if is_fx else None,"gap":gap if is_fx else None}}
+
 def swing_sigs(client, syms):
     out = []
     for sym in syms:
@@ -8024,16 +8100,17 @@ class AccountEngine:
         status["scan_stage"] = "checking_strategy_gate"
         held = {str(p.get("symbol", "")).upper() for p in positions
                 if not p.get("pending_close")
-                and (mode != "scalp_money" or str(p.get("strategy", "scalp")).lower() != "scalp_money")}
+                and not (mode in ("scalp_money", "cash") and str(p.get("strategy", "scalp")).lower() == mode)}
         gate_started = time.monotonic()
         status["gate_check_started_at"] = int(self._clock())
-        allowed, reason, detail = _al_strategy_gate(self.learning, mode)
+        learning_scope = self.cash_learning if mode == "cash" else self.learning
+        allowed, reason, detail = _al_strategy_gate(learning_scope, mode)
         status["gate_check_completed_at"] = int(self._clock())
         status["gate_check_duration_ms"] = round((time.monotonic() - gate_started) * 1000, 1)
         status["learning_gate_status"] = str((detail or {}).get("status", "UNKNOWN"))
         if self._gate_state.get(mode) != allowed:
             self._gate_state[mode] = allowed
-            self.db.record_learning_decision(self.user_id, self.learning.learning_label, "strategy_gate_allow" if allowed else "strategy_gate_pause",
+            self.db.record_learning_decision(self.user_id, learning_scope.learning_label, "strategy_gate_allow" if allowed else "strategy_gate_pause",
                                              mode, None, {"reason": reason, **{k: v for k, v in detail.items() if k in ("status", "sample")}})
         if not allowed:
             self.state["last_learning_guard"] = reason
@@ -8143,6 +8220,27 @@ class AccountEngine:
                     sig = safely(scalp_money_sig, self.client, symbol, stage)
                     if sig: signals.append(sig)
                 signals.sort(key=lambda x: float(x.get("quality_score", 0)), reverse=True)
+        elif mode == "cash":
+            foreign_held = {str(p.get("symbol", "")).upper() for p in positions
+                            if not p.get("pending_close") and str(p.get("strategy", "scalp")).lower() != "cash"}
+            pool = [x for x in symbols if x not in foreign_held]
+            if pool:
+                batch_size = max(4, min(16, int(settings.get("cash_scan_batch_size", 12) or 12)))
+                offset = self._cash_scan_offset % len(pool)
+                batch = (pool[offset:] + pool[:offset])[:batch_size]
+                self._cash_scan_offset = (offset + len(batch)) % len(pool)
+                strength_map = cash_currency_strength(self.client, batch)
+                status["currency_strength"] = {k: round(v, 5) for k, v in strength_map.items()}
+                status["currency_strength_updated_at"] = int(self._clock())
+                cash_positions = [p for p in positions if str(p.get("strategy", "")).lower() == "cash" and not p.get("pending_close")]
+                for symbol in batch:
+                    if self._stop.is_set(): break
+                    sig = safely(cash_sig, self.client, symbol, strength_map, cash_positions, settings)
+                    if sig: signals.append(sig)
+                signals.sort(key=lambda x: float(x.get("quality_score", 0) or 0), reverse=True)
+                status["scanner_batch"] = list(batch)
+            else:
+                status["scanner_batch"] = []
         elif mode == "swing":
             # Swing trades only symbols explicitly saved in this account's Swing watchlist.
             swing_watchlist = settings.get("swing_watchlist", [])
@@ -8161,7 +8259,7 @@ class AccountEngine:
         status["signals_found"] = len(signals)
         status["scan_stage"] = "evaluating_signals" if signals else "no_signal"
         status["candidate_symbols"] = (len(universe) if mode == "scalp" else
-                                       len(pool) if mode == "scalp_money" else
+                                       len(pool) if mode in ("scalp_money", "cash") else
                                        len(swing_symbols) if mode == "swing" else len(day_symbols))
         for sig in signals:
             if self._stop.is_set() or not self.state.get("strategy_running", {}).get(mode, False):
@@ -8234,19 +8332,20 @@ class AccountEngine:
         original_side = str(sig["side"]).lower()
         session = adaptive_session_utc()
         # Adaptive learning is on by default for every strategy (direction + context + gates).
+        learning_scope = self.cash_learning if strategy == "cash" else self.learning
         learning_on = settings.get("adaptive_learning") is not False
         if learning_on and settings.get("learning_direction_override") is not False:
-            decision = _al_direction_decision(self.learning, strategy, symbol, session, sig.get("setup_type", "general"), original_side)
+            decision = _al_direction_decision(learning_scope, strategy, symbol, session, sig.get("setup_type", "general"), original_side)
             if decision.get("changed"):
-                self.db.record_learning_decision(self.user_id, self.learning.learning_label, "direction_override", strategy, symbol,
+                self.db.record_learning_decision(self.user_id, learning_scope.learning_label, "direction_override", strategy, symbol,
                                                  {k: decision.get(k) for k in ("original_side", "side", "status", "reason")})
             sig["side"] = decision.get("side", original_side)
             sig["direction_learning"] = decision
         sig["original_signal_side"] = original_side
         side = sig["side"]
-        ok_ctx, ctx_reason = _al_should_allow_context(self.learning, strategy, symbol, session, side)
+        ok_ctx, ctx_reason = _al_should_allow_context(learning_scope, strategy, symbol, session, side)
         if not ok_ctx:
-            self.db.record_learning_decision(self.user_id, self.learning.learning_label, "context_block", strategy, symbol, {"reason": ctx_reason})
+            self.db.record_learning_decision(self.user_id, learning_scope.learning_label, "context_block", strategy, symbol, {"reason": ctx_reason})
             return self._reject(sig, ctx_reason)
         if not cache_instrument_conditions(self.client, symbol, force=True):
             return self._reject(sig, "instrument metadata is unavailable or unsupported")
@@ -8319,8 +8418,16 @@ class AccountEngine:
         positions = self.db.list_positions(self.user_id, self.account_label)
         same_symbol = [p for p in positions
                        if str(p.get("symbol", "")).upper() == symbol and not p.get("pending_close")]
-        if strategy != "scalp_money" and same_symbol:
+        if strategy not in ("scalp_money", "cash") and same_symbol:
             return self._reject(sig, "a position is already open on this symbol")
+        if strategy == "cash":
+            conflicting = [p for p in same_symbol if str(p.get("strategy", "scalp")).lower() != "cash"
+                           or str(p.get("side", "")).lower() != str(side).lower()]
+            if conflicting:
+                return self._reject(sig, "CASH basket cannot mix strategies or opposite directions")
+            signal_id = sig.get("signal_id")
+            if signal_id and any(p.get("signal_id") == signal_id for p in same_symbol):
+                return self._reject(sig, "this CASH candle signal has already been used")
         if strategy == "scalp_money":
             conflicting = [p for p in same_symbol
                            if str(p.get("strategy", "scalp")).lower() != "scalp_money"
@@ -8341,6 +8448,13 @@ class AccountEngine:
             spread["spread_target_pct"], sig.get("strength", 0.0)
         )
         requested = RiskManager.clamp_risk_fraction(base_risk * min(1.0, factor))
+        if strategy == "cash":
+            cash_basket = [p for p in positions if str(p.get("strategy", "")).lower() == "cash"
+                           and str(p.get("basket_id") or "") == str(sig.get("basket_id") or "")]
+            used_basket_risk = sum(max(0.0, _fin(p.get("risk_usd"), 0.0) or 0.0) for p in cash_basket)
+            max_basket_risk = equity * float(settings.get("cash_max_basket_risk_pct", 3.0)) / 100.0
+            if used_basket_risk + requested * equity > max_basket_risk + 1e-8:
+                return self._reject(sig, "CASH basket risk cap would be exceeded")
         daily = self.db.get_daily_risk(self.user_id, today, self.account_label) or {}
         control = self.db.get_account_control(self.user_id, self.account_label)
         max_open = strategy_max_positions_for(settings, strategy)
@@ -8456,7 +8570,8 @@ class AccountEngine:
                 return self._reject(sig, f"duplicate order prevented (intent {row['status']})")
             stage = str(sig.get("stage", "A")).upper()
             stage_cfg = SCALP_MONEY_STAGES.get(stage, SCALP_MONEY_STAGES["A"])
-            basket_id = f"scalp_money:{symbol}:{side}" if strategy == "scalp_money" else None
+            basket_id = (f"scalp_money:{symbol}:{side}" if strategy == "scalp_money" else
+                         str(sig.get("basket_id") or f"cash:{symbol}:{side}") if strategy == "cash" else None)
             basket_members = [p for p in stored if p.get("basket_id") == basket_id] if basket_id else []
             basket_starts = [_fin(p.get("basket_created_at") or p.get("opened_at")) for p in basket_members]
             basket_starts = [value for value in basket_starts if value is not None and value > 0]
@@ -8468,11 +8583,16 @@ class AccountEngine:
                     "partial_taken": False, "break_even_moved": False, "trailing_stop_active": False,
                     "opened_at": opened_at, "pnl": 0.0,
                     "basket_id": basket_id,
-                    "basket_tp_rr": _fin(settings.get("basket_tp_rr"), 1.0) if strategy == "scalp_money" else None,
+                    "basket_tp_rr": _fin(settings.get("basket_tp_rr"), 1.0) if strategy == "scalp_money" else _fin(settings.get("cash_basket_tp_rr"), 1.5) if strategy == "cash" else None,
                     "basket_created_at": min(basket_starts) if basket_starts else (opened_at if strategy == "scalp_money" else None),
                     "max_hold_seconds": int(stage_cfg.get("max_hold_minutes", 60)) * 60 if strategy == "scalp_money" else 0,
                     "signal_id": sig.get("signal_id") if strategy == "scalp_money" else None,
-                    "stage": stage if strategy == "scalp_money" else None}
+                    "stage": stage if strategy == "scalp_money" else None,
+                    "cash_grid_level": int(sig.get("grid_level", len(basket_members))) if strategy == "cash" else None,
+                    "cash_grid_spacing": _fin(sig.get("grid_spacing")) if strategy == "cash" else None,
+                    "cash_strength_snapshot": sig.get("currency_strength") if strategy == "cash" else None,
+                    "basket_max_loss_pct": float(settings.get("cash_max_basket_loss_pct", 2.0)) if strategy == "cash" else None,
+                    "max_hold_seconds": int(float(settings.get("cash_max_hold_minutes", 240)) * 60) if strategy == "cash" else int(stage_cfg.get("max_hold_minutes", 60)) * 60 if strategy == "scalp_money" else 0}
             self.db.update_order_intent(self.user_id, self.account_label, key, "submitted", detail=json.dumps(plan, default=str))
             try:
                 result = self.client.place_order(symbol, side, lots, sl, tp, idempotency_key=key)
