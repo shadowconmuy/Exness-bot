@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main, user-dashboard-strategy-settings]
+    branches: ["**"]
 
 permissions:
   contents: read
@@ -19,3 +19,5 @@ jobs:
           python-version: "3.12"
       - name: Compile Python sources
         run: python -m py_compile bot.py database.py
+      - name: Run strategy safety regression tests
+        run: python -m unittest discover -s tests -v
