@@ -11749,7 +11749,7 @@ _PORTAL_JS = r"""(function () {
     }
   }
 
-  function applyStatus(st) {  function applyStatus(st) {
+  function applyStatus(st) {
     if (!st) return;
     if (st.settings) applyAccountData({ settings: st.settings });
     var active = st.strategy_running || (st.engine && st.engine.strategy_running) || {};
