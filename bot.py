@@ -3833,7 +3833,9 @@ def cache_instrument_conditions(c, sym, force=False):
         if cached and not force and now - cached["checked_at"] < _INSTRUMENT_SPEC_TTL:
             return bool(cached.get("eligible"))
     try:
-        cond = c.get_instrument_conditions(name)
+        # Retry transient transport/rate-limit failures. They are not evidence that
+        # an instrument is invalid and must never be cached as an ineligible result.
+        cond = _with_retry(lambda: c.get_instrument_conditions(name))
         if not isinstance(cond, dict):
             raise ValueError("invalid broker instrument conditions")
         category = str(cond.get("category", "") or "").strip().lower()
@@ -3888,6 +3890,9 @@ def cache_instrument_conditions(c, sym, force=False):
             "session_state": "open" if mode == "enabled" else "temporarily_disabled",
             "checked_at": now,
         }
+    except BrokerTransientError:
+        # Preserve the discovery cursor so the same symbol is retried next cycle.
+        raise
     except Exception as exc:
         record = {"eligible": False, "trade_enabled": False,
                   "reason": str(exc)[:180], "checked_at": now}
@@ -3898,6 +3903,16 @@ def cache_instrument_conditions(c, sym, force=False):
     elif not record["trade_enabled"]:
         print(f"[instrument session] {name}: currently trading_disabled; retained for next open session")
     return bool(record["eligible"])
+
+def instrument_session_is_open(c, sym):
+    """Return the last broker-confirmed session permission for this account symbol."""
+    name = str(sym or "").strip().upper()
+    cache = (getattr(c, "_instrument_specs", {}) if getattr(c, "user_scoped", False)
+             else _INSTRUMENT_SPECS)
+    with _INSTRUMENT_SPECS_LOCK:
+        item = cache.get(name)
+        return bool(item and item.get("eligible") and item.get("trade_enabled"))
+
 
 def discover_tradable_symbols(c, instruments, limit=None):
     """Discover account instruments whose broker metadata supports safe sizing."""
@@ -7454,6 +7469,7 @@ class AccountEngine:
                               last_entry_signal=None, last_entry_result=None,
                               discovery_checked=0, discovery_cursor=0, discovery_total=0,
                               discovery_eligible_total=0, discovery_progress_pct=0.0,
+                              account_eligible_symbols=0, session_open_symbols=0,
                               signal_checks_started=0, signal_checks_completed=0,
                               signal_errors=0, no_signal_count=0, last_signal_error="",
                               last_signal_error_symbol=None, last_signal_check_at=None)
@@ -7810,14 +7826,19 @@ class AccountEngine:
                             discovery_progress_pct=round(100.0 * self._discovery_index / max(1, self._discovery_total), 1))
                 instruments = self._discovery_instruments or []
                 try:
-                    batch_size = max(1, min(30, int(os.getenv("EXNESS_DISCOVERY_BATCH_SIZE", "12"))))
+                    # A moderate batch shortens a full 100+ instrument pass without
+                    # flooding Exness; transient failures still preserve the cursor.
+                    batch_size = max(1, min(30, int(os.getenv("EXNESS_DISCOVERY_BATCH_SIZE", "24"))))
                 except (TypeError, ValueError):
-                    batch_size = 12
+                    batch_size = 24
                 stop_at = min(len(instruments), self._discovery_index + batch_size)
                 while self._discovery_index < stop_at and not self._stop.is_set():
+                    # Advance only after a definitive broker response. A transient
+                    # connection/rate-limit failure leaves this symbol at the cursor
+                    # so the next cycle retries it instead of silently skipping it.
                     sym = instruments[self._discovery_index]
-                    self._discovery_index += 1
                     eligible = cache_instrument_conditions(self.client, sym)
+                    self._discovery_index += 1
                     if eligible:
                         self._discovery_eligible.append(sym)
                     self._discovery_checked += 1
@@ -7834,11 +7855,23 @@ class AccountEngine:
                                       discovery_eligible_total=len(self._discovery_eligible),
                                       discovery_progress_pct=round(100.0 * self._discovery_index / max(1, self._discovery_total), 1))
                 self._discovery_complete = self._discovery_index >= len(instruments)
-                self._cycle_symbols = tuple(self._discovery_eligible)
+                # Keep closed-session instruments in the verified account universe,
+                # but do not waste candle/signal requests on markets Exness says are
+                # currently disabled. They are rechecked after the 120s conditions TTL.
+                session_open = [
+                    sym for sym in self._discovery_eligible
+                    if instrument_session_is_open(self.client, sym)
+                ]
+                self._cycle_symbols = tuple(session_open)
+                for name in STRATEGY_TIMEFRAME_SECONDS:
+                    if self.state.get("strategy_running", {}).get(name):
+                        statuses.setdefault(name, {}).update(
+                            account_eligible_symbols=len(self._discovery_eligible),
+                            session_open_symbols=len(session_open))
                 print(
                     f"[instrument discovery] checked={self._discovery_checked}/"
                     f"{self._discovery_total} eligible={len(self._discovery_eligible)} "
-                    f"complete={self._discovery_complete}"
+                    f"session_open={len(session_open)} complete={self._discovery_complete}"
                 )
                 return list(self._cycle_symbols)
             except Exception as exc:
