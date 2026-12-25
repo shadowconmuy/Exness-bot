@@ -2942,9 +2942,9 @@ class ExnessClient:
             raise RuntimeError("Exness returned instruments, but none contained a usable symbol")
         return normalized
 
-    def get_instrument_conditions(self, sym):
+    def get_instrument_conditions(self, sym, timeout=8):
         p = f"/v1/configuration/accounts/{self.account_id}/instruments/{sym}/conditions"
-        data = self._get_json(self._ap(), p)
+        data = self._get_json(self._ap(), p, timeout=max(3, min(10, int(timeout))))
         if not isinstance(data, dict) or data.get("instrument") != sym:
             raise RuntimeError("Exness did not return trading conditions for " + sym)
         return data
@@ -3810,7 +3810,7 @@ def is_cent(sym):
     name = str(sym or "").strip().lower()
     return name.endswith("-c") or (name.endswith("c") and not name.endswith("usc"))
 
-def cache_instrument_conditions(c, sym, force=False):
+def cache_instrument_conditions(c, sym, force=False, *, sleep=time.sleep, stop=None):
     """Cache account-supported sizing metadata separately from current session permission.
 
     Exness' tradable_only instrument list is the account-level universe. Its
@@ -3838,7 +3838,10 @@ def cache_instrument_conditions(c, sym, force=False):
     try:
         # Retry transient transport/rate-limit failures. They are not evidence that
         # an instrument is invalid and must never be cached as an ineligible result.
-        cond = _with_retry(lambda: c.get_instrument_conditions(name))
+        cond = _with_retry(
+            lambda: c.get_instrument_conditions(name, timeout=8),
+            attempts=2, base_delay=0.5, sleep=sleep, stop=stop
+        )
         if not isinstance(cond, dict):
             raise ValueError("invalid broker instrument conditions")
         category = str(cond.get("category", "") or "").strip().lower()
@@ -7836,20 +7839,38 @@ class AccountEngine:
                 try:
                     # A moderate batch shortens a full 100+ instrument pass without
                     # flooding Exness; transient failures still preserve the cursor.
-                    batch_size = max(1, min(30, int(os.getenv("EXNESS_DISCOVERY_BATCH_SIZE", "24"))))
+                    batch_size = max(1, min(12, int(os.getenv("EXNESS_DISCOVERY_BATCH_SIZE", "12"))))
                 except (TypeError, ValueError):
-                    batch_size = 24
+                    batch_size = 12
                 stop_at = min(len(instruments), self._discovery_index + batch_size)
                 while self._discovery_index < stop_at and not self._stop.is_set():
                     # Advance only after a definitive broker response. A transient
                     # connection/rate-limit failure leaves this symbol at the cursor
                     # so the next cycle retries it instead of silently skipping it.
                     sym = instruments[self._discovery_index]
-                    eligible = cache_instrument_conditions(self.client, sym)
+                    symbol_started = time.monotonic()
+                    for name in STRATEGY_TIMEFRAME_SECONDS:
+                        if self.state.get("strategy_running", {}).get(name):
+                            statuses.setdefault(name, {}).update(
+                                discovery_current_symbol=sym,
+                                discovery_symbol_started_at=int(self._clock()),
+                                discovery_stage="checking_instrument_conditions"
+                            )
+                    print(f"[instrument discovery] checking {sym} cursor={self._discovery_index + 1}/{self._discovery_total}")
+                    try:
+                        eligible = cache_instrument_conditions(
+                            self.client, sym, sleep=self._sleep, stop=self._stop
+                        )
+                    except BrokerTransientError as exc:
+                        elapsed = round(time.monotonic() - symbol_started, 2)
+                        print(f"[instrument discovery] transient failure {sym} after {elapsed}s: {_redact_diagnostic_text(exc)}")
+                        raise
                     self._discovery_index += 1
                     if eligible:
                         self._discovery_eligible.append(sym)
                     self._discovery_checked += 1
+                    elapsed = round(time.monotonic() - symbol_started, 2)
+                    print(f"[instrument discovery] checked {sym} eligible={bool(eligible)} duration={elapsed}s cursor={self._discovery_index}/{self._discovery_total}")
                     # Keep dashboard diagnostics live while the shared batch is
                     # running; otherwise all strategies appear frozen at 0/0.
                     for name in STRATEGY_TIMEFRAME_SECONDS:
@@ -7857,6 +7878,8 @@ class AccountEngine:
                             st = statuses.setdefault(name, {})
                             st.update(discovery_stage="checking_instrument_conditions",
                                       discovery_last_symbol=sym,
+                                      discovery_current_symbol=None,
+                                      discovery_symbol_started_at=None,
                                       discovery_total=self._discovery_total,
                                       discovery_checked=self._discovery_checked,
                                       discovery_cursor=self._discovery_index,
