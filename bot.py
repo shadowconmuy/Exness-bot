@@ -10045,8 +10045,12 @@ async def multi_account_learning(account_label: str, request: Request):
     cash_scope = LearningScope(user["id"], label, strategy="cash", environment=meta.get("account_mode"))
     normal = _al_get_status(scope, _al_DEFAULTS)
     cash_status = _al_get_status(cash_scope, _al_DEFAULTS)
-    normal["strategies"]["cash"] = cash_status["strategies"]["cash"]
-    normal["scorecard"]["cash"] = _al_scorecard(cash_scope)["cash"]
+    normal.setdefault("strategies", {})["cash"] = (cash_status.get("strategies") or {}).get("cash", {})
+    # _al_get_status intentionally returns strategy profiles, not scorecards.
+    # Build the standard account scorecard explicitly before adding CASH, whose
+    # learning history is isolated to this account and environment.
+    normal["scorecard"] = _al_scorecard(scope)
+    normal["scorecard"]["cash"] = _al_scorecard(cash_scope).get("cash", {})
     normal["learning_scopes"] = {"existing_strategies": "user_shared_demo_real", "cash": "cash_account_scoped"}
     normal["cash_decisions"] = app_database.list_learning_decisions(user["id"], cash_scope.learning_label)
     return normal
