@@ -7911,11 +7911,15 @@ class AccountEngine:
                 for p in live:
                     row=broker_by_id[str(p.get("id"))]
                     if any(row.get(k) is not None for k in ("profit","swap","commission")):
-                        floating += sum(_fin(row.get(k),0.0) or 0.0 for k in ("profit","swap","commission"))*fx
+                        member_pnl = sum(_fin(row.get(k),0.0) or 0.0 for k in ("profit","swap","commission"))*fx
                     else:
                         tick=self.client.get_tick(str(p["symbol"]))
                         price=float(tick["bid"] if str(p.get("side")).lower()=="buy" else tick["ask"])
-                        floating += pnl_usd(self.client,p["symbol"],p["side"],float(p["entry"]),price,float(p["lots"]))
+                        member_pnl = pnl_usd(self.client,p["symbol"],p["side"],float(p["entry"]),price,float(p["lots"]))
+                    floating += member_pnl
+                    if abs(float(p.get("pnl",0.0) or 0.0)-member_pnl) > 0.0001:
+                        p["pnl"] = round(member_pnl,4)
+                        changed = True
                 risk=sum(max(0.0,_fin(p.get("risk_usd"),0.0) or 0.0) for p in live)
                 tp_rr=_fin(live[0].get("basket_tp_rr"),1.5) or 1.5
                 max_loss=equity*(_fin(live[0].get("basket_max_loss_pct"),2.0) or 2.0)/100.0
@@ -8739,6 +8743,24 @@ class AccountEngine:
             self.db.update_order_intent(self.user_id, self.account_label, key, "unknown", detail=json.dumps(plan, default=str))
             return self._reject(sig, "broker did not return a trackable position; waiting for reconciliation")
         item = result.get("position") if isinstance(result.get("position"), dict) else {}
+        if str(plan.get("strategy", "")).lower() == "cash":
+            # CASH is not marked filled until a fresh broker position snapshot contains the
+            # returned position ID. Unknown outcomes remain unresolved and are reconciled later.
+            try:
+                broker_snapshot = self.client.get_positions()
+                confirmed_row = next((x for x in broker_snapshot if isinstance(x, dict)
+                    and str(x.get("position_id", x.get("id"))) == str(broker_id)), None)
+            except Exception as verify_error:
+                self.db.update_order_intent(self.user_id, self.account_label, key, "unknown",
+                    position_id=str(broker_id), detail=json.dumps(plan, default=str))
+                self.state["unresolved_order"] = key
+                return self._reject(sig, "CASH order returned an ID but broker confirmation is unavailable: " + _redact_diagnostic_text(verify_error))
+            if not isinstance(confirmed_row, dict):
+                self.db.update_order_intent(self.user_id, self.account_label, key, "unknown",
+                    position_id=str(broker_id), detail=json.dumps(plan, default=str))
+                self.state["unresolved_order"] = key
+                return self._reject(sig, "CASH order is awaiting broker position confirmation; reconciliation will retry")
+            item = confirmed_row
         filled = _fin(item.get("volume"), lots)
         if filled > lots + 1e-8:                                   # more than ordered: close it and stop
             try: self.client.close_position(str(broker_id), idempotency_key=f"over-{key}")
