@@ -10024,8 +10024,9 @@ async def multi_cash_status(account_label: str, request: Request):
     runtime = _MULTI_RUNTIMES.peek(user["id"], label)
     state = _public_state(runtime.state) if runtime else {}
     status = (state.get("strategy_status") or {}).get("cash", {})
-    trades = [t for t in app_database.list_trades(user["id"], account_label=label)
-              if str(t.get("strategy", "")).lower() == "cash"]
+    all_cash_trades = [t for t in app_database.list_trades(user["id"], account_label=label)
+                       if str(t.get("strategy", "")).lower() == "cash"]
+    trades = [t for t in all_cash_trades if t.get("pnl_status") == VERIFIED_PNL]
     wins = [t for t in trades if float(t.get("pnl", 0) or 0) > 0]
     gross_loss = sum(abs(float(t.get("pnl", 0) or 0)) for t in trades if float(t.get("pnl", 0) or 0) < 0)
     realized = sum(float(t.get("pnl", 0) or 0) for t in trades)
